@@ -1,0 +1,6 @@
+.ipynb_checkpoints/
+__pycache__/
+results/
+geometry-of-truth/
+.env
+.DS_Store
