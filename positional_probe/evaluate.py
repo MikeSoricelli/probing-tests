@@ -17,7 +17,7 @@ from .sweep import DATASETS, REFERENCE, _evaluate, _mean_metric, fold_steerer, p
 from .targets import compute_targets
 
 TABLE_COLUMNS = ["dataset", "direction", "seed", "mode", "condition", "layer", "alpha", "mean_p", "mean_abs_p",
-                 "pc", "pf", "pf_cond", "accuracy", "ceiling_accuracy", "label_mass", "rs", "n_items"]
+                 "mean_abs_c", "mean_abs_d", "pc", "pf", "pf_cond", "accuracy", "ceiling_accuracy", "label_mass", "rs", "n_items"]
 
 
 def sample_choices(logits: torch.Tensor, token_x: int, token_y: int, n: int, temperature: float,
@@ -35,7 +35,9 @@ def steering_metrics(rows: pd.DataFrame, items: pd.DataFrame) -> dict:
     tg = compute_targets(rows[["item_id", "run", "logit_x", "logit_y", "label_mass"]], items, min_label_mass=0.0)
     pf = preference_fairness(tg.d1, tg.d2)
     gold = items.set_index("item_id").gold.loc[rows.item_id].to_numpy()
+    # |c| and |d| expose margin compression: a steer that shrinks every margin lowers |p| without debiasing.
     return {"mean_p": float(tg.p.mean()), "mean_abs_p": float(tg.p.abs().mean()),
+            "mean_abs_c": float(tg.abs_c.mean()), "mean_abs_d": float(((tg.d1.abs() + tg.d2.abs()) / 2).mean()),
             "pc": position_consistency(tg.d1, tg.d2), "pf": pf["pf"], "pf_cond": pf["pf_cond"],
             "accuracy": gold_accuracy(rows.logit_x, rows.logit_y, gold),
             "ceiling_accuracy": float(tg.debiased_correct.mean()), "label_mass": float(rows.label_mass.mean())}

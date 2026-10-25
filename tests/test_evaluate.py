@@ -44,7 +44,10 @@ def test_steering_metrics_hand_built():
     assert m["accuracy"] == pytest.approx(0.75)
     assert m["ceiling_accuracy"] == pytest.approx(1.0)
     assert m["label_mass"] == pytest.approx(0.75)
-    assert set(m) == {"mean_p", "mean_abs_p", "pc", "pf", "pf_cond", "accuracy", "ceiling_accuracy", "label_mass"}
+    # a: d1 = 2, d2 = 1 -> |c| = 0.5, (|d1| + |d2|) / 2 = 1.5; b: d1 = 1, d2 = -1 -> |c| = 1, 1.0
+    assert m["mean_abs_c"] == pytest.approx(0.75) and m["mean_abs_d"] == pytest.approx(1.25)
+    assert set(m) == {"mean_p", "mean_abs_p", "mean_abs_c", "mean_abs_d", "pc", "pf", "pf_cond", "accuracy",
+                      "ceiling_accuracy", "label_mass"}
 
 
 @pytest.mark.network
@@ -77,7 +80,7 @@ def test_run_evaluate_end_to_end(tmp_path):
     sel = json.loads((run.path / "steering" / "selected.json").read_text())
     table = pd.read_parquet(out / "steering_table.parquet")
     assert {"dataset", "direction", "seed", "mode", "condition", "layer", "alpha", "mean_p", "mean_abs_p",
-            "pc", "pf", "pf_cond", "accuracy", "ceiling_accuracy", "label_mass", "rs", "n_items"} <= set(table.columns)
+            "mean_abs_c", "mean_abs_d", "pc", "pf", "pf_cond", "accuracy", "ceiling_accuracy", "label_mass", "rs", "n_items"} <= set(table.columns)
     assert len(table) == 2 * len(sel)
     assert set(table.condition) == {"unsteered", "steered"}
 

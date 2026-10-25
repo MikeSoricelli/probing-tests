@@ -61,3 +61,23 @@ def test_report_does_not_import_torch():
             "bad = [m for m in ('torch', 'transformers') if m in sys.modules]; "
             "sys.exit(1 if bad else 0)")
     assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+def test_report_steering_shows_margin_columns_and_note(synthetic_run_dir):
+    section = build_report(synthetic_run_dir).read_text().split("## 8. Steering")[1]
+    header = next(ln for ln in section.splitlines() if ln.startswith("| dataset"))
+    for col in ("|c| before", "|c| after", "|d| before", "|d| after"):
+        assert col in header
+    assert "margin compression" in section
+
+
+def test_report_reporting_folds_come_from_run_config(synthetic_run_dir):
+    section = build_report(synthetic_run_dir).read_text().split("## 8. Steering")[1]
+    assert "reporting folds (2-4)" in section            # config.yaml without these keys: defaults 5 / [0, 1]
+    (synthetic_run_dir / "config.yaml").write_text(
+        "name: synthetic\nprobe:\n  n_splits: 4\nsteer:\n  selection_folds: [0]\n")
+    section = build_report(synthetic_run_dir).read_text().split("## 8. Steering")[1]
+    assert "reporting folds (1-3)" in section and "(2-4)" not in section
+    (synthetic_run_dir / "config.yaml").write_text(
+        "name: synthetic\nprobe:\n  n_splits: 5\nsteer:\n  selection_folds: [1, 3]\n")
+    assert "reporting folds (0, 2, 4)" in build_report(synthetic_run_dir).read_text()

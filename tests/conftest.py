@@ -241,6 +241,7 @@ def synthetic_run_dir(tmp_path):
             for cond, alpha in (("unsteered", 0.0), ("steered", 1.0)):
                 table.append({"dataset": ds, "direction": direction, "seed": seed, "mode": mode,
                               "condition": cond, "layer": 2, "alpha": alpha, "mean_p": 0.1, "mean_abs_p": 1.0 - alpha / 2,
+                              "mean_abs_c": 0.7, "mean_abs_d": 1.2 - alpha / 2,
                               "pc": 0.5 + alpha / 4, "pf": 0.1, "pf_cond": 0.2, "accuracy": 0.7,
                               "ceiling_accuracy": 0.8, "label_mass": 0.9, "rs": 0.9, "n_items": 12})
             verdicts[key] = {"pc_up": True, "abs_p_down": True, "beats_random": None, "noninferior": None,

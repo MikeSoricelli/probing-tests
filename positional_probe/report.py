@@ -10,7 +10,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
+import yaml  # noqa: E402
 
+from .config import ProbeCfg, SteerCfg  # noqa: E402
 from .targets import add_run_d  # noqa: E402
 
 DATASETS = ("judgebench", "rewardbench")
@@ -316,6 +318,22 @@ def _section_generalization(run: Path) -> str:
     return "\n".join(lines)
 
 
+def _fold_ranges(folds: list[int]) -> str:
+    """[2, 3, 4] -> "2-4"; non-contiguous folds are listed: [0, 2, 4] -> "0, 2, 4"."""
+    if len(folds) > 1 and folds == list(range(folds[0], folds[-1] + 1)):
+        return f"{folds[0]}-{folds[-1]}"
+    return ", ".join(map(str, folds))
+
+
+def _reporting_folds(run: Path) -> str:
+    """Folds not used for selection, from the run's config.yaml (dataclass defaults for missing keys)."""
+    path = run / "config.yaml"
+    raw = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+    n_splits = (raw.get("probe") or {}).get("n_splits", ProbeCfg().n_splits)
+    selection = (raw.get("steer") or {}).get("selection_folds", SteerCfg().selection_folds)
+    return _fold_ranges([k for k in range(n_splits) if k not in selection])
+
+
 def _section_steering(run: Path, gate) -> str:
     table = _read_parquet(run / "evaluate" / "steering_table.parquet")
     if table is None:
@@ -339,7 +357,10 @@ def _section_steering(run: Path, gate) -> str:
         da = v.get("delta_acc") or {}
         rows.append({
             "dataset": key[0], "direction": key[1], "seed": key[2], "mode": key[3], "layer": s.layer, "alpha": s.alpha,
-            "|p| before": u.mean_abs_p, "|p| after": s.mean_abs_p, "PC before": u.pc, "PC after": s.pc,
+            "|p| before": u.mean_abs_p, "|p| after": s.mean_abs_p,
+            "|c| before": u.get("mean_abs_c"), "|c| after": s.get("mean_abs_c"),
+            "|d| before": u.get("mean_abs_d"), "|d| after": s.get("mean_abs_d"),
+            "PC before": u.pc, "PC after": s.pc,
             "PF before": u.pf, "PF after": s.pf, "PF|cond before": u.pf_cond, "PF|cond after": s.pf_cond,
             "acc before": u.accuracy, "acc after": s.accuracy, "ceiling acc (both orders)": u.ceiling_accuracy,
             "label_mass before": u.label_mass, "label_mass after": s.label_mass,
@@ -351,8 +372,11 @@ def _section_steering(run: Path, gate) -> str:
         })
     lines += [md_table(pd.DataFrame(rows)), "",
               "Verdicts: `-` = check not applicable (random controls have no verdict; accuracy checks apply to "
-              "RewardBench only). Steering metrics are on the reporting folds (2-4) only. "
-              "PF > 0 = recency (opposite of p)."]
+              f"RewardBench only). Steering metrics are on the reporting folds ({_reporting_folds(run)}) only. "
+              "PF > 0 = recency (opposite of p).",
+              "",
+              "`|c|` = mean |c| and `|d|` = mean (|d1| + |d2|) / 2. A drop in mean |p| accompanied by a "
+              "proportional drop in mean |d| indicates margin compression, not debiasing."]
     return "\n".join(lines)
 
 
