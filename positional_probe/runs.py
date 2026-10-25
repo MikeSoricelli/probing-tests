@@ -21,7 +21,9 @@ class PrecisionMismatchError(RuntimeError):
 
 def _git_commit() -> str | None:
     try:
-        out = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+        # The package's own checkout, not whatever directory the run was started from.
+        out = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True,
+                             cwd=Path(__file__).parent)
         return out.stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -80,7 +82,7 @@ class RunDir:
         if recorded != self.hash:
             raise StaleRunError(
                 f"stage '{stage}' in {self.path} was completed with config {recorded}, "
-                f"current config is {self.hash}; use a new run name or force=True"
+                f"current config is {self.hash}; use a new run name or recompute with --force"
             )
         return True
 

@@ -54,3 +54,20 @@ def test_clear_done_removes_only_named_markers(tmp_path):
         run.mark_done(s)
     run.clear_done(["train", "steer", "evaluate"])  # evaluate has no marker: ignored
     assert run.stage_done("extract") and not run.stage_done("train") and not run.stage_done("steer")
+
+
+def test_stale_message_points_to_cli_force(tmp_path):
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path)})
+    RunDir(cfg).mark_done("extract")
+    cfg2 = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), "seed": 9})
+    with pytest.raises(StaleRunError) as e:
+        RunDir(cfg2).stage_done("extract")
+    assert "--force" in str(e.value) and "force=True" not in str(e.value)
+
+
+def test_git_commit_does_not_depend_on_cwd(tmp_path, monkeypatch):
+    import re
+
+    from positional_probe.runs import _git_commit
+    monkeypatch.chdir(tmp_path)  # not a git repository
+    assert re.fullmatch(r"[0-9a-f]{40}", _git_commit() or "")
