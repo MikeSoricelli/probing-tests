@@ -46,3 +46,11 @@ def test_metadata_records_model_shape(tmp_path):
     run.write_metadata({"model": "m", "quant": "none", "dtype": "float32", "n_layers": 2, "d_model": 16})
     meta = json.loads(run.file("metadata.json").read_text())
     assert meta["n_layers"] == 2 and meta["d_model"] == 16 and meta["model"] == "m"
+
+
+def test_clear_done_removes_only_named_markers(tmp_path):
+    run = RunDir(load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path)}))
+    for s in ("extract", "train", "steer"):
+        run.mark_done(s)
+    run.clear_done(["train", "steer", "evaluate"])  # evaluate has no marker: ignored
+    assert run.stage_done("extract") and not run.stage_done("train") and not run.stage_done("steer")

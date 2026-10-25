@@ -61,14 +61,24 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_config(args.config, _overrides(args))
     run = RunDir(cfg, force=args.force)
-    stages = list(STAGES) if args.command == "run" else [args.command]
+    order = list(STAGES)
+    stages = order if args.command == "run" else [args.command]
     try:
         for stage in stages:
             if not args.force and run.stage_done(stage):
                 print(f"skip {stage}: already done")
                 continue
+            # A stage reads its upstream outputs, so they must be current for this config.
+            earlier = order[:order.index(stage)]
+            missing = next((s for s in earlier if not run.stage_done(s)), None)
+            if missing:
+                print(f"error: cannot run {stage}: earlier stage '{missing}' is not done for this config "
+                      f"(hash {run.hash}) in {run.path}. Run '{missing}' first, or use the 'run' command.",
+                      file=sys.stderr)
+                return 1
             print(f"{stage}: running")
             STAGES[stage](cfg, run)
+            run.clear_done(order[order.index(stage) + 1:])  # later stages were built on the old outputs
     except StaleRunError as e:
         print(f"error: {e}\nPass --force to recompute this run with the current config.", file=sys.stderr)
         return 1

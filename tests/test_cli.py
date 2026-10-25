@@ -21,8 +21,8 @@ def test_override_flags_map_to_config(monkeypatch, tmp_path):
 
 
 def test_layers_flag_parses_comma_separated_ints(monkeypatch, tmp_path):
-    seen = _record(monkeypatch, "train")
-    assert main(["train", "configs/tiny_test.yaml", "--layers", "0,1", "--output-dir", str(tmp_path)]) == 0
+    seen = _record(monkeypatch, "extract")
+    assert main(["extract", "configs/tiny_test.yaml", "--layers", "0,1", "--output-dir", str(tmp_path)]) == 0
     assert seen["cfg"].probe.layers == [0, 1]
 
 
@@ -42,6 +42,47 @@ def test_stale_run_returns_nonzero_with_force_hint(monkeypatch, tmp_path, capsys
     assert main(base) == 0
     assert main(base + ["--limit", "4"]) != 0  # different config hash, same run name
     assert "--force" in capsys.readouterr().err
+
+
+def _fake_stages(monkeypatch, calls):
+    for stage in STAGES:
+        monkeypatch.setitem(STAGES, stage, lambda cfg, run, s=stage: (calls.append(s), run.mark_done(s)))
+    monkeypatch.setattr("positional_probe.cli.build_report", lambda path: None)
+
+
+def test_forced_stage_refused_when_upstream_not_current(monkeypatch, tmp_path, capsys):
+    calls = []
+    _fake_stages(monkeypatch, calls)
+    base = ["configs/tiny_test.yaml", "--output-dir", str(tmp_path)]
+    assert main(["run", *base]) == 0
+    calls.clear()
+    # config change, then forcing train alone: extract's outputs belong to the old config
+    assert main(["train", *base, "--limit", "4", "--force"]) != 0
+    assert calls == [] and "extract" in capsys.readouterr().err
+    assert main(["run", *base, "--limit", "4"]) == 0
+    assert calls == ["extract", "train", "steer", "evaluate"]
+
+
+def test_single_stage_refused_when_upstream_missing(monkeypatch, tmp_path, capsys):
+    calls = []
+    _fake_stages(monkeypatch, calls)
+    assert main(["steer", "configs/tiny_test.yaml", "--output-dir", str(tmp_path)]) != 0
+    assert calls == [] and "extract" in capsys.readouterr().err
+
+
+def test_rerunning_a_stage_invalidates_later_stages(monkeypatch, tmp_path):
+    calls = []
+    _fake_stages(monkeypatch, calls)
+    base = ["configs/tiny_test.yaml", "--output-dir", str(tmp_path)]
+    assert main(["run", *base]) == 0
+    calls.clear()
+    assert main(["extract", *base, "--force"]) == 0
+    assert calls == ["extract"]
+    for s in ("train", "steer", "evaluate"):
+        assert not (tmp_path / "tiny_test" / "stages" / f"{s}.done").exists()
+    calls.clear()
+    assert main(["run", *base]) == 0
+    assert calls == ["train", "steer", "evaluate"]
 
 
 def test_run_chains_stages_in_order(monkeypatch, tmp_path):

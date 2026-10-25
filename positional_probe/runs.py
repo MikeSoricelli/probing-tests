@@ -87,6 +87,11 @@ class RunDir:
     def mark_done(self, stage: str) -> None:
         self.file(f"stages/{stage}.done").write_text(self.hash)
 
+    def clear_done(self, stages) -> None:
+        """Remove the done-markers of these stages (missing markers are ignored)."""
+        for stage in stages:
+            self._marker(stage).unlink(missing_ok=True)
+
     def check_precision(self, model_meta: dict) -> None:
         meta_path = self.path / "metadata.json"
         if not meta_path.exists():
