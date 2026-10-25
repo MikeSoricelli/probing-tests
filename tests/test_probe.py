@@ -48,10 +48,15 @@ def test_too_few_groups_clear_error():                         # Review Focus 4
 
 
 def test_inner_cv_is_grouped(synthetic):
-    # twins are identical rows; with LOO the chosen alpha would hit the grid minimum
-    X, y, groups = synthetic(twins_identical=True)
-    pipe = fit_ridge(X, y, groups, list(np.logspace(-2, 6, 9)))
-    assert pipe.named_steps["ridge"].alpha > 1e-2
+    # twins are identical rows and y is noise: an inner CV that splits twins rewards memorizing
+    # (small alpha), a grouped one does not, so grouping must pick a strictly larger alpha
+    alphas = list(np.logspace(-2, 6, 9))
+    for seed in range(5):
+        X, y, groups = synthetic(twins_identical=True, seed=seed)
+        grouped = fit_ridge(X, y, groups, alphas).named_steps["ridge"].alpha
+        twins_split = fit_ridge(X, y, np.arange(len(y)), alphas).named_steps["ridge"].alpha
+        assert grouped > 1e-2
+        assert grouped > twins_split
 
 
 def test_probe_recovers_signal_and_beats_shuffled(synthetic):

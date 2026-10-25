@@ -66,6 +66,7 @@ class RunDir:
             "git_commit": _git_commit(),
             "config_hash": self.hash,
         }
+        meta.update({k: model_meta[k] for k in ("n_layers", "d_model") if model_meta.get(k) is not None})
         self.file("metadata.json").write_text(json.dumps(meta, indent=2))
 
     def _marker(self, stage: str) -> Path:

@@ -38,3 +38,11 @@ def test_file_and_metadata(tmp_path):
     for k in ("model", "quant", "dtype", "gpu", "package_version", "git_commit", "config_hash"):
         assert k in meta
     assert run.file("config.yaml").exists()
+
+
+def test_metadata_records_model_shape(tmp_path):
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path)})
+    run = RunDir(cfg)
+    run.write_metadata({"model": "m", "quant": "none", "dtype": "float32", "n_layers": 2, "d_model": 16})
+    meta = json.loads(run.file("metadata.json").read_text())
+    assert meta["n_layers"] == 2 and meta["d_model"] == 16 and meta["model"] == "m"
