@@ -90,3 +90,45 @@ def test_run_steer_end_to_end(tmp_path):
         assert isinstance(v["layer"], int) and isinstance(v["alpha"], float)
         assert isinstance(v["infeasible"], bool)
     assert run.stage_done("steer")
+
+
+# ---------------------------------------------------------------- final-review fixes
+
+def test_every_shipped_config_plans_a_nonzero_alpha():
+    from pathlib import Path
+
+    from positional_probe.config import load_config
+    paths = sorted(Path("configs").glob("*.yaml"))
+    assert paths
+    for p in paths:
+        assert any(s.alpha != 0 for s in plan_settings(True, load_config(p))), p
+
+
+def test_run_steer_rejects_grid_without_nonzero_alpha(tmp_path):
+    from positional_probe.config import load_config
+    from positional_probe.runs import RunDir
+    from positional_probe.sweep import run_steer
+
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), "steer.alphas": [0]})
+    with pytest.raises(ValueError, match="steer.alphas"):
+        run_steer(cfg, RunDir(cfg))
+
+
+def test_chunk_write_is_atomic(tmp_path, monkeypatch):
+    from positional_probe.sweep import _write_parquet_atomic
+
+    target = tmp_path / "chunk.parquet"
+    df = pd.DataFrame({"a": [1, 2]})
+    real = pd.DataFrame.to_parquet
+
+    def broken(self, path, *a, **kw):  # a disconnect mid-write: partial bytes, then failure
+        open(path, "wb").write(b"PAR1 partial")
+        raise OSError("disconnected")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", broken)
+    with pytest.raises(OSError):
+        _write_parquet_atomic(df, target)
+    assert not target.exists()  # resume will recompute this chunk instead of reading a broken file
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", real)
+    _write_parquet_atomic(df, target)
+    pd.testing.assert_frame_equal(pd.read_parquet(target), df)

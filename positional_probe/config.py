@@ -50,7 +50,7 @@ class ProbeCfg:
 @dataclass(frozen=True)
 class SteerCfg:
     layer_offsets: list[int] = field(default_factory=lambda: [-4, 0, 4])
-    alphas: list[float] = field(default_factory=list)
+    alphas: list[float] = field(default_factory=lambda: [-8, -4, -2, -1, 0, 1, 2, 4, 8])
     n_random: int = 3
     selection_folds: list[int] = field(default_factory=lambda: [0, 1])
 

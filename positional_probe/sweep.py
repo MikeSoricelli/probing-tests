@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+from pathlib import Path
 from typing import NamedTuple
 
 import joblib
@@ -134,12 +136,28 @@ def _steer_fold(cfg, run, model, tokenizer, items_by_id, dataset, t, k, resolved
     return pd.DataFrame(recs, columns=RESULT_COLUMNS)
 
 
+def _write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
+    """Write via a temp file and rename, so an interrupted write never leaves a chunk that resume trusts."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        df.to_parquet(tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def run_steer(cfg: Config, run: RunDir) -> None:
     """Steer every held-out item with its own fold's directions; write results and the selection."""
+    if not any(a != 0 for a in cfg.steer.alphas):
+        raise ValueError(f"steer.alphas {list(cfg.steer.alphas)} has no alpha != 0, so there is nothing to steer; "
+                         "set steer.alphas (e.g. [-8, -4, -2, -1, 0, 1, 2, 4, 8])")
     gate = json.loads((run.path / "probes" / "gate.json").read_text())
     gate_passed = bool(gate.get("passed")) and not gate.get("skipped")
     n_layers, primary = _n_layers(run), primary_layer(cfg, run)
     resolved = _resolve(plan_settings(gate_passed, cfg), primary, n_layers, available_layers(cfg, run))
+    if not resolved:
+        raise ValueError(f"no steering setting survives: steer.layer_offsets {cfg.steer.layer_offsets} around "
+                         f"primary layer {primary} hit no extracted layer {available_layers(cfg, run)}")
 
     model, tokenizer, meta = load_model(cfg.model)
     run.check_precision(meta.as_dict())
@@ -158,8 +176,8 @@ def run_steer(cfg: Config, run: RunDir) -> None:
         for k in sorted(t.fold.unique()):
             path = chunk_dir / f"{dataset}_fold{k}.parquet"
             if not path.exists():
-                _steer_fold(cfg, run, model, tokenizer, items_by_id, dataset, t, k, resolved,
-                            primary).to_parquet(path)
+                _write_parquet_atomic(_steer_fold(cfg, run, model, tokenizer, items_by_id, dataset, t, k,
+                                                  resolved, primary), path)
             chunks.append(pd.read_parquet(path))
     results = pd.concat(chunks, ignore_index=True)[RESULT_COLUMNS]
     results.to_parquet(run.file("steering/results.parquet"))
