@@ -11,7 +11,7 @@ import numpy as np
 import yaml
 
 # Purpose constants: each random purpose uses default_rng([seed, PURPOSE]).
-LABELS, XY_ASSIGN, FOLDS, RANDOM_DIRS, SAMPLING, BOOTSTRAP = 1, 2, 3, 4, 5, 6
+LABELS, XY_ASSIGN, FOLDS, RANDOM_DIRS, SAMPLING, BOOTSTRAP, SHUFFLE = 1, 2, 3, 4, 5, 6, 7
 
 
 @dataclass(frozen=True)
