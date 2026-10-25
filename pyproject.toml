@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "positional_probe"
+version = "0.1.0"
+description = "Probe and steer position bias in an LLM judge"
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "transformers>=4.44",
+    "accelerate",
+    "scikit-learn",
+    "numpy",
+    "scipy",
+    "pandas",
+    "pyarrow",
+    "pyyaml",
+    "datasets",
+    "matplotlib",
+    "joblib",
+]
+
+[project.optional-dependencies]
+quant = ["bitsandbytes"]
+dev = ["pytest", "nbformat", "nbconvert", "ipykernel"]
+
+[tool.setuptools]
+packages = ["positional_probe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["network: tests that need network access (model/dataset downloads)"]
