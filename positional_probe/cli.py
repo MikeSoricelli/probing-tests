@@ -23,6 +23,31 @@ STAGES: dict[str, Callable[[Config, RunDir], None]] = {
 }
 
 
+class StageOrderError(RuntimeError):
+    """A stage was requested while an earlier stage is not done for this config."""
+
+
+def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False) -> bool:
+    """Run one stage unless it is already done; refuse if an upstream stage is not current.
+
+    Returns True if the stage ran, False if it was skipped. Shared by the CLI and the notebook.
+    """
+    if not force and run.stage_done(name):
+        print(f"skip {name}: already done")
+        return False
+    order = list(STAGES)
+    # A stage reads its upstream outputs, so they must be current for this config.
+    missing = next((s for s in order[:order.index(name)] if not run.stage_done(s)), None)
+    if missing:
+        raise StageOrderError(
+            f"cannot run {name}: earlier stage '{missing}' is not done for this config "
+            f"(hash {run.hash}) in {run.path}. Run '{missing}' first, or use the 'run' command.")
+    print(f"{name}: running")
+    STAGES[name](cfg, run)
+    run.clear_done(order[order.index(name) + 1:])  # later stages were built on the old outputs
+    return True
+
+
 def _layers(text: str) -> list[int]:
     try:
         return [int(x) for x in text.split(",") if x.strip()]
@@ -61,26 +86,15 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = load_config(args.config, _overrides(args))
     run = RunDir(cfg, force=args.force)
-    order = list(STAGES)
-    stages = order if args.command == "run" else [args.command]
+    stages = list(STAGES) if args.command == "run" else [args.command]
     try:
         for stage in stages:
-            if not args.force and run.stage_done(stage):
-                print(f"skip {stage}: already done")
-                continue
-            # A stage reads its upstream outputs, so they must be current for this config.
-            earlier = order[:order.index(stage)]
-            missing = next((s for s in earlier if not run.stage_done(s)), None)
-            if missing:
-                print(f"error: cannot run {stage}: earlier stage '{missing}' is not done for this config "
-                      f"(hash {run.hash}) in {run.path}. Run '{missing}' first, or use the 'run' command.",
-                      file=sys.stderr)
-                return 1
-            print(f"{stage}: running")
-            STAGES[stage](cfg, run)
-            run.clear_done(order[order.index(stage) + 1:])  # later stages were built on the old outputs
+            run_stage(stage, cfg, run, force=args.force)
     except StaleRunError as e:
         print(f"error: {e}\nPass --force to recompute this run with the current config.", file=sys.stderr)
+        return 1
+    except StageOrderError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 1
     if args.command == "run":
         print(f"report: {build_report(run.path)}")

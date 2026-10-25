@@ -1,0 +1,43 @@
+import nbformat
+import pytest
+
+from positional_probe.cli import STAGES, StageOrderError, run_stage
+from positional_probe.config import load_config
+from positional_probe.runs import RunDir
+
+
+def test_notebook_structure():
+    nb = nbformat.read("notebooks/02_judge_position_bias.ipynb", as_version=4)
+    nbformat.validate(nb)
+    src = "\n".join(c.source for c in nb.cells if c.cell_type == "code")
+    for stage in ["extract", "train", "steer", "evaluate"]:
+        assert f'STAGES["{stage}"]' in src
+    assert "def " not in src            # no pipeline logic defined in the notebook
+    assert all(not c.outputs for c in nb.cells if c.cell_type == "code")
+
+
+def test_real_configs_load():
+    for p in ["configs/llama32_3b_smoke.yaml", "configs/llama31_8b_judgebench_rewardbench.yaml"]:
+        assert load_config(p).model.quant == "auto"
+
+
+def test_real_config_values():
+    smoke = load_config("configs/llama32_3b_smoke.yaml")
+    assert smoke.model.name == "meta-llama/Llama-3.2-3B-Instruct" and smoke.data.limit == 40
+    full = load_config("configs/llama31_8b_judgebench_rewardbench.yaml")
+    assert full.model.name == "meta-llama/Llama-3.1-8B-Instruct" and full.data.limit is None
+    assert full.steer.alphas == [-8, -4, -2, -1, 0, 1, 2, 4, 8]
+
+
+def test_run_stage_skips_done_and_enforces_order(monkeypatch, tmp_path):
+    calls = []
+    for s in STAGES:
+        monkeypatch.setitem(STAGES, s, lambda cfg, run, s=s: (calls.append(s), run.mark_done(s)))
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path)})
+    run = RunDir(cfg)
+    with pytest.raises(StageOrderError, match="extract"):
+        run_stage("train", cfg, run)
+    assert run_stage("extract", cfg, run) is True
+    assert run_stage("extract", cfg, run) is False      # already done: skipped
+    assert run_stage("train", cfg, run) is True
+    assert calls == ["extract", "train"]
