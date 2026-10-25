@@ -148,6 +148,11 @@ def _n_layers(run: RunDir) -> int:
     return len(list((run.path / "activations" / POSITION).glob("layer_*.npy")))
 
 
+def primary_layer(cfg: Config, run: RunDir) -> int:
+    """The gate's probe layer: cfg.probe.primary_layer, else n_layers // 2."""
+    return cfg.probe.primary_layer if cfg.probe.primary_layer is not None else _n_layers(run) // 2
+
+
 def _load_layer(run: RunDir, layer: int, rows: np.ndarray) -> np.ndarray:
     acts = np.load(run.path / "activations" / POSITION / f"layer_{layer:02d}.npy", mmap_mode="r")
     return np.asarray(acts[rows], dtype=np.float32)
@@ -284,8 +289,7 @@ def _generalize(cfg: Config, run: RunDir, primary: int, src: tuple, tgt: tuple) 
 
 
 def run_gate_and_generalization(cfg: Config, run: RunDir) -> None:
-    n_layers = _n_layers(run)
-    primary = cfg.probe.primary_layer if cfg.probe.primary_layer is not None else n_layers // 2
+    primary = primary_layer(cfg, run)
     base = run.path / "probes"
     present = [ds for ds in ("judgebench", "rewardbench") if (base / ds / "oof.parquet").exists()]
     tables = {ds: pd.read_parquet(base / ds / "table.parquet") for ds in present}
@@ -336,7 +340,7 @@ def run_gate_and_generalization(cfg: Config, run: RunDir) -> None:
 
 def run_train(cfg: Config, run: RunDir) -> None:
     n_layers = _n_layers(run)
-    primary = cfg.probe.primary_layer if cfg.probe.primary_layer is not None else n_layers // 2
+    primary = primary_layer(cfg, run)
     present = set(pd.read_parquet(run.file("targets.parquet")).dataset)
     for dataset in (ds for ds in cfg.data.datasets if ds in present):
         train_dataset(cfg, run, dataset, n_layers, primary)
