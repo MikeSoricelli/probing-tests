@@ -9,7 +9,7 @@ description = "Probe and steer position bias in an LLM judge"
 requires-python = ">=3.10"
 dependencies = [
     "torch",
-    "transformers>=4.44",
+    "transformers>=4.56",  # from_pretrained(dtype=), logits_to_keep=
     "accelerate",
     "scikit-learn",
     "numpy",

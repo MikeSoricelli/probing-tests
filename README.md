@@ -34,6 +34,8 @@ Notebook 02 is a thin wrapper around the `positional_probe` package, which you c
 pip install -e ".[dev]"      # add ".[quant]" for bitsandbytes (4-/8-bit loading on CUDA)
 ```
 
+Requires `transformers>=4.56`. Tested with Python 3.12, torch 2.14.1 and transformers 5.20.2.
+
 ```bash
 python -m positional_probe run      configs/<exp>.yaml   # all stages in order, then the report
 python -m positional_probe extract  configs/<exp>.yaml
@@ -43,7 +45,7 @@ python -m positional_probe evaluate configs/<exp>.yaml   # repetition stability 
 python -m positional_probe report   runs/<name>/         # CPU-only; rebuild report.md and figures
 ```
 
-Each stage skips itself if it is already done for the same config; pass `--force` to recompute. A stage refuses to run if an earlier stage is not done for the current config. Overrides: `--model`, `--limit N`, `--quant`, `--layers 8,12,16`, `--output-dir`.
+Each stage skips itself if it is already done for the same config; pass `--force` to recompute. A stage refuses to run if an earlier stage is not done for the current config. Overrides: `--model`, `--limit N`, `--quant`, `--layers 8,12,16`, `--output-dir`. `--layers` must include the primary layer (`probe.primary_layer`, default `n_layers // 2`).
 
 Configs: `configs/llama32_3b_smoke.yaml` (Llama-3.2-3B, 40 items per dataset), `configs/llama31_8b_judgebench_rewardbench.yaml` (Llama-3.1-8B, full data), `configs/tiny_test.yaml` (random-weight tiny model for tests). The Llama models are gated, so set `HF_TOKEN`.
 

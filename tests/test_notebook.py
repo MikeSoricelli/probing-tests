@@ -53,3 +53,13 @@ def test_run_stage_skips_done_and_enforces_order(monkeypatch, tmp_path):
     assert run_stage("extract", cfg, run) is False      # already done: skipped
     assert run_stage("train", cfg, run) is True
     assert calls == ["extract", "train"]
+
+
+def test_notebook_installs_quant_extra():
+    nb = nbformat.read("notebooks/02_judge_position_bias.ipynb", as_version=4)
+    installs = [ln.strip() for c in nb.cells if c.cell_type == "code"
+                for ln in c.source.splitlines() if "pip install" in ln]
+    assert len(installs) == 2
+    assert any('"positional_probe[quant] @ git+https://github.com/MikeSoricelli/probing-tests.git@main"' in ln
+               for ln in installs)
+    assert any('-e "..[quant]"' in ln for ln in installs)
