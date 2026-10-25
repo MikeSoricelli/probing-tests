@@ -11,8 +11,11 @@ from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .config import FOLDS, SHUFFLE, Config, rng
-from .metrics import per_item, r2, sign_accuracy, spearman
+from typing import NamedTuple
+
+from .config import BOOTSTRAP, FOLDS, SHUFFLE, Config, rng
+from .metrics import (BootResult, flag_metrics, group_bootstrap_diff, per_item, r2, sign_accuracy,
+                      spearman)
 from .runs import RunDir
 from .targets import add_run_d
 
@@ -219,10 +222,123 @@ def train_dataset(cfg: Config, run: RunDir, dataset: str, n_layers: int, primary
                   for layer, name, pred in preds]).to_parquet(out / "sweep.parquet")
 
 
+# ---------------------------------------------------------------- gate, flags, generalization (spec 7.4-7.6)
+
+class GateResult(NamedTuple):
+    passed: bool
+    b1: BootResult
+    b2: BootResult
+
+
+def gate(p_hat, b1_hat, b2_hat, y, groups, n_boot: int, gen: np.random.Generator) -> GateResult:
+    """Paired group bootstrap of Spearman(probe) - Spearman(B); passes when both CIs exclude 0 from below."""
+    b1 = group_bootstrap_diff(spearman, p_hat, b1_hat, y, groups, n_boot, gen)
+    b2 = group_bootstrap_diff(spearman, p_hat, b2_hat, y, groups, n_boot, gen)
+    return GateResult(bool(b1.lo > 0 and b2.lo > 0), b1, b2)
+
+
+def gpt_to_claude_split(table: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Positional (train, test) indices: gpt rows with no group in the claude split; all claude rows."""
+    split, groups = table.meta_split.to_numpy(), table.group_key.to_numpy()
+    claude = split == "claude"
+    train = (split == "gpt") & ~np.isin(groups, np.unique(groups[claude]))
+    return np.flatnonzero(train), np.flatnonzero(claude)
+
+
+def _json_safe(v):
+    if isinstance(v, dict):
+        return {k: _json_safe(x) for k, x in v.items()}
+    if isinstance(v, float) and np.isnan(v):
+        return None
+    return v
+
+
+def _boot_dict(b: BootResult) -> dict:
+    return _json_safe(b._asdict())
+
+
+def _oof_at(run: RunDir, dataset: str, t: pd.DataFrame, model: str, layer: int) -> np.ndarray:
+    oof = pd.read_parquet(run.path / "probes" / dataset / "oof.parquet")
+    o = oof[(oof.model == model) & (oof.layer == layer)].set_index("row").pred
+    return o.reindex(t.row).to_numpy()
+
+
+def _gate_dataset(cfg: Config, run: RunDir, dataset: str, t: pd.DataFrame, primary: int) -> GateResult:
+    return gate(_oof_at(run, dataset, t, "probe", primary), _oof_at(run, dataset, t, "b1", -1),
+                _oof_at(run, dataset, t, "b2", -1), t.p.to_numpy(), t.group_key.to_numpy(),
+                cfg.probe.n_boot, rng(cfg, BOOTSTRAP))  # fresh generator: independent of dataset order
+
+
+def _generalize(cfg: Config, run: RunDir, primary: int, src: tuple, tgt: tuple) -> list[dict]:
+    """Fit probe/b1/b2 on all source rows, score Spearman and R^2 on all target rows."""
+    (src_name, src_t, src_rows), (tgt_name, tgt_t, tgt_rows) = src, tgt
+    Xs, Xt = _load_layer(run, primary, src_rows), _load_layer(run, primary, tgt_rows)
+    ys, yt = src_t.p.to_numpy(), tgt_t.p.to_numpy()
+    probe = fit_ridge(Xs, ys, src_t.group_key.to_numpy(), cfg.probe.ridge_alphas)
+    b1 = fit_linear(b1_features(src_t.d), ys)
+    b2 = fit_linear(b2_features(src_t.d, src_t.label_mass), ys)
+    preds = {"probe": probe.predict(Xt), "b1": b1.predict(b1_features(tgt_t.d)),
+             "b2": b2.predict(b2_features(tgt_t.d, tgt_t.label_mass))}
+    return [{"train": src_name, "test": tgt_name, "model": m, "spearman": spearman(pr, yt), "r2": r2(pr, yt)}
+            for m, pr in preds.items()]
+
+
+def run_gate_and_generalization(cfg: Config, run: RunDir) -> None:
+    n_layers = _n_layers(run)
+    primary = cfg.probe.primary_layer if cfg.probe.primary_layer is not None else n_layers // 2
+    base = run.path / "probes"
+    present = [ds for ds in ("judgebench", "rewardbench") if (base / ds / "oof.parquet").exists()]
+    tables = {ds: pd.read_parquet(base / ds / "table.parquet") for ds in present}
+
+    gate_out: dict = {"dataset": "judgebench", "layer": primary}
+    if "judgebench" in tables:
+        res = _gate_dataset(cfg, run, "judgebench", tables["judgebench"], primary)
+        gate_out.update(passed=res.passed, b1=_boot_dict(res.b1), b2=_boot_dict(res.b2))
+    else:
+        gate_out.update(passed=False, skipped="judgebench not in run")
+    if "rewardbench" in tables:
+        res = _gate_dataset(cfg, run, "rewardbench", tables["rewardbench"], primary)
+        gate_out["report_only"] = {"rewardbench": {"passed": res.passed, "b1": _boot_dict(res.b1),
+                                                   "b2": _boot_dict(res.b2)}}
+    (base / "gate.json").write_text(json.dumps(gate_out, indent=2))
+
+    for ds, t in tables.items():
+        p_hat = _oof_at(run, ds, t, "probe", primary)
+        flags = flag_metrics(p_hat, t.d.to_numpy(), t.consistent.to_numpy())
+        (base / ds / "flags.json").write_text(json.dumps(_json_safe(flags), indent=2))
+
+    def full(ds):
+        return ds, tables[ds], tables[ds].row.to_numpy()
+
+    def subset(ds, name, idx):
+        t = tables[ds].iloc[idx]
+        return name, t, t.row.to_numpy()
+
+    cells, skipped, rows = [], [], []
+    if "judgebench" in tables and "rewardbench" in tables:
+        cells += [(full("judgebench"), full("rewardbench")), (full("rewardbench"), full("judgebench"))]
+    else:
+        skipped += [{"train": a, "test": b, "reason": "dataset not in run"}
+                    for a, b in (("judgebench", "rewardbench"), ("rewardbench", "judgebench"))]
+    if "judgebench" in tables:
+        tr, te = gpt_to_claude_split(tables["judgebench"])
+        if len(tr) and len(te):
+            cells.append((subset("judgebench", "judgebench-gpt", tr), subset("judgebench", "judgebench-claude", te)))
+        else:
+            skipped.append({"train": "judgebench-gpt", "test": "judgebench-claude", "reason": "empty split"})
+    else:
+        skipped.append({"train": "judgebench-gpt", "test": "judgebench-claude", "reason": "dataset not in run"})
+    for src, tgt in cells:
+        rows += _generalize(cfg, run, primary, src, tgt)
+    pd.DataFrame(rows, columns=["train", "test", "model", "spearman", "r2"]).to_parquet(base / "generalization.parquet")
+    (base / "generalization.json").write_text(json.dumps({"skipped": skipped}, indent=2))
+
+
 def run_train(cfg: Config, run: RunDir) -> None:
     n_layers = _n_layers(run)
     primary = cfg.probe.primary_layer if cfg.probe.primary_layer is not None else n_layers // 2
     present = set(pd.read_parquet(run.file("targets.parquet")).dataset)
     for dataset in (ds for ds in cfg.data.datasets if ds in present):
         train_dataset(cfg, run, dataset, n_layers, primary)
+    run_gate_and_generalization(cfg, run)
     run.mark_done("train")

@@ -10,8 +10,8 @@ from sklearn.linear_model import Ridge
 
 from positional_probe.config import load_config
 from positional_probe.metrics import spearman
-from positional_probe.probe import (average_runs, dataset_table, fit_ridge, make_folds,
-                                    oof_predict, run_train)
+from positional_probe.probe import (average_runs, dataset_table, fit_ridge, gate, gpt_to_claude_split,
+                                    make_folds, oof_predict, run_gate_and_generalization, run_train)
 from positional_probe.runs import RunDir
 from positional_probe.targets import compute_targets
 
@@ -95,10 +95,19 @@ def test_fast_ridge_matches_gridsearch(synthetic, n, d, snr):
 N_LAYERS, D_MODEL = 3, 12
 
 
-def _fake_run(tmp_path, n_jb=30, n_rb=20, primary_layer=None):
+def _split(ds, k):
+    """Judgebench splits: k < 10 alternate gpt/claude within shared groups, 10-21 gpt, 22+ claude."""
+    if ds != "judgebench":
+        return "test"
+    return ("claude" if k % 2 else "gpt") if k < 10 else ("gpt" if k < 22 else "claude")
+
+
+def _fake_run(tmp_path, n_jb=30, n_rb=20, primary_layer=None, datasets=None, jb_splits=False):
     overrides = {"output_dir": str(tmp_path), "probe.n_splits": 3, "probe.ridge_alphas": [1.0, 100.0]}
     if primary_layer is not None:
         overrides["probe.primary_layer"] = primary_layer
+    if datasets is not None:
+        overrides["data.datasets"] = datasets
     cfg = load_config("configs/tiny_test.yaml", overrides)
     run = RunDir(cfg)
     g = np.random.default_rng(0)
@@ -108,7 +117,7 @@ def _fake_run(tmp_path, n_jb=30, n_rb=20, primary_layer=None):
             rows.append({"item_id": f"{ds}-{k}", "dataset": ds, "source": "s", "group_key": f"{ds}-g{k // 2}",
                          "question": "q", "response_x": "x" * int(g.integers(5, 50)),
                          "response_y": "y" * int(g.integers(5, 50)), "gold": "X" if k % 2 else "Y",
-                         "meta_split": "test", "label_x": "Fox", "label_y": "Owl", "token_x": 1, "token_y": 2})
+                         "meta_split": _split(ds, k) if jb_splits else "test", "label_x": "Fox", "label_y": "Owl", "token_x": 1, "token_y": 2})
     items = pd.DataFrame(rows)
     lrows = []
     for it in items.itertuples():
@@ -200,3 +209,63 @@ def test_present_dataset_with_too_few_groups_raises(tmp_path):
     cfg, run, _, _ = _fake_run(tmp_path, n_rb=4)  # 2 groups < 3 splits
     with pytest.raises(ValueError, match=r"rewardbench: only 2 groups"):
         run_train(cfg, run)
+
+
+# ---------------------------------------------------------------- gate, flags, generalization
+
+def test_gate_pass_and_fail(synthetic):
+    X, y, groups = synthetic(snr=3.0)
+    gen = np.random.default_rng(0)
+    good = gate(y + gen.normal(0, .1, len(y)), y * 0 + gen.normal(0, 1, len(y)), gen.normal(0, 1, len(y)), y, groups, 500, gen)
+    assert good.passed
+    bad = gate(gen.normal(0, 1, len(y)), y, y, y, groups, 500, gen)
+    assert not bad.passed
+
+
+def test_gpt_to_claude_excludes_shared_groups(two_split_table):
+    train_idx, test_idx = gpt_to_claude_split(two_split_table)
+    shared = set(two_split_table[two_split_table.meta_split == "claude"].group_key)
+    assert shared.isdisjoint(set(two_split_table.loc[train_idx, "group_key"]))
+    assert len(train_idx) == 3 * 2 and set(two_split_table.loc[test_idx, "meta_split"]) == {"claude"}
+    assert len(test_idx) == 5 * 2
+
+
+def _strict_json(path):
+    def bad(c):
+        raise ValueError(f"non-JSON constant {c}")
+    return json.loads(path.read_text(), parse_constant=bad)
+
+
+def test_gate_and_generalization_artifacts(tmp_path):
+    cfg, run, _, _ = _fake_run(tmp_path, jb_splits=True)
+    run_train(cfg, run)
+    primary = N_LAYERS // 2
+    probes = run.path / "probes"
+    gate_json = _strict_json(probes / "gate.json")
+    assert gate_json["dataset"] == "judgebench" and gate_json["layer"] == primary
+    assert isinstance(gate_json["passed"], bool)
+    for k in ("b1", "b2"):
+        assert set(gate_json[k]) == {"mean", "lo", "hi", "n_valid"}
+        assert set(gate_json["report_only"]["rewardbench"][k]) == {"mean", "lo", "hi", "n_valid"}
+    assert isinstance(gate_json["report_only"]["rewardbench"]["passed"], bool)
+    assert gate_json["passed"] == (gate_json["b1"]["lo"] > 0 and gate_json["b2"]["lo"] > 0)
+    for ds in ("judgebench", "rewardbench"):
+        assert set(_strict_json(probes / ds / "flags.json")) == {"precision", "recall", "auroc"}
+    gen = pd.read_parquet(probes / "generalization.parquet")
+    assert {"train", "test", "model", "spearman", "r2"} <= set(gen.columns)
+    assert set(gen.model) == {"probe", "b1", "b2"}
+    assert set(zip(gen.train, gen.test)) == {("judgebench", "rewardbench"), ("rewardbench", "judgebench"),
+                                             ("judgebench-gpt", "judgebench-claude")}
+    assert _strict_json(probes / "generalization.json")["skipped"] == []
+
+
+def test_gate_and_generalization_skip_when_judgebench_absent(tmp_path):
+    cfg, run, _, _ = _fake_run(tmp_path, datasets=["rewardbench"])
+    run_train(cfg, run)
+    gate_json = _strict_json(run.path / "probes" / "gate.json")
+    assert gate_json["passed"] is False and gate_json["skipped"] == "judgebench not in run"
+    assert "rewardbench" in gate_json["report_only"]
+    assert not (run.path / "probes" / "judgebench").exists()
+    gen = pd.read_parquet(run.path / "probes" / "generalization.parquet")
+    assert len(gen) == 0
+    assert len(_strict_json(run.path / "probes" / "generalization.json")["skipped"]) == 3

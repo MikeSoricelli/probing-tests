@@ -62,3 +62,15 @@ def render_fixture(tok, filler):
     row = pd.Series({"question": "Q", "response_x": filler, "response_y": "ry",
                      "label_x": "Fox", "label_y": "Owl"})
     return render(row, 1, tok, "v1", True)
+
+
+@pytest.fixture
+def two_split_table():
+    """JudgeBench-like table: groups g0-g2 appear in both gpt and claude splits, g3-g5 only gpt, g6-g7 only claude."""
+    rows = []
+    for g, splits in {0: "gc", 1: "gc", 2: "gc", 3: "g", 4: "g", 5: "g", 6: "c", 7: "c"}.items():
+        for s in splits:
+            for run in (1, 2):
+                rows.append({"item_id": f"i{g}{s}", "run": run, "group_key": f"g{g}",
+                             "meta_split": "gpt" if s == "g" else "claude"})
+    return pd.DataFrame(rows)
