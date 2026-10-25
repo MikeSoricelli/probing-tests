@@ -148,6 +148,11 @@ def _n_layers(run: RunDir) -> int:
     return len(list((run.path / "activations" / POSITION).glob("layer_*.npy")))
 
 
+def available_layers(cfg: Config, run: RunDir) -> list[int]:
+    """Layers with activations: cfg.probe.layers, else all of the model's layers."""
+    return sorted(cfg.probe.layers) if cfg.probe.layers is not None else list(range(_n_layers(run)))
+
+
 def primary_layer(cfg: Config, run: RunDir) -> int:
     """The gate's probe layer: cfg.probe.primary_layer, else n_layers // 2."""
     return cfg.probe.primary_layer if cfg.probe.primary_layer is not None else _n_layers(run) // 2
@@ -186,7 +191,7 @@ def _tertiles(pred: np.ndarray, t: pd.DataFrame) -> pd.DataFrame:
 
 # ---------------------------------------------------------------- stage
 
-def train_dataset(cfg: Config, run: RunDir, dataset: str, n_layers: int, primary: int) -> None:
+def train_dataset(cfg: Config, run: RunDir, dataset: str, layers: list[int], primary: int) -> None:
     t = dataset_table(run, dataset)
     y, groups, folds = t.p.to_numpy(), t.group_key.to_numpy(), t.fold.to_numpy()
     ids, rows = t.item_id.to_numpy(), t.row.to_numpy()
@@ -209,7 +214,7 @@ def train_dataset(cfg: Config, run: RunDir, dataset: str, n_layers: int, primary
     for name, X in (("b1", b1_features(t.d)), ("b2", b2_features(t.d, t.label_mass)), ("length", length_X)):
         preds.append((-1, name, oof_predict(linear, X, y, groups, folds)[0]))
 
-    for layer in range(n_layers):
+    for layer in layers:
         X = _load_layer(run, layer, rows)
         pred, models = oof_predict(ridge, X, y, groups, folds)
         for k, model in zip(np.unique(folds), models):
@@ -339,10 +344,13 @@ def run_gate_and_generalization(cfg: Config, run: RunDir) -> None:
 
 
 def run_train(cfg: Config, run: RunDir) -> None:
-    n_layers = _n_layers(run)
+    layers = available_layers(cfg, run)
     primary = primary_layer(cfg, run)
+    if primary not in layers:
+        raise ValueError(f"primary layer {primary} is not in probe.layers {layers}; "
+                         f"include it in --layers or set probe.primary_layer to one of them")
     present = set(pd.read_parquet(run.file("targets.parquet")).dataset)
     for dataset in (ds for ds in cfg.data.datasets if ds in present):
-        train_dataset(cfg, run, dataset, n_layers, primary)
+        train_dataset(cfg, run, dataset, layers, primary)
     run_gate_and_generalization(cfg, run)
     run.mark_done("train")

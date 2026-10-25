@@ -102,8 +102,10 @@ def _split(ds, k):
     return ("claude" if k % 2 else "gpt") if k < 10 else ("gpt" if k < 22 else "claude")
 
 
-def _fake_run(tmp_path, n_jb=30, n_rb=20, primary_layer=None, datasets=None, jb_splits=False):
+def _fake_run(tmp_path, n_jb=30, n_rb=20, primary_layer=None, datasets=None, jb_splits=False, layers=None):
     overrides = {"output_dir": str(tmp_path), "probe.n_splits": 3, "probe.ridge_alphas": [1.0, 100.0]}
+    if layers is not None:
+        overrides["probe.layers"] = layers
     if primary_layer is not None:
         overrides["probe.primary_layer"] = primary_layer
     if datasets is not None:
@@ -203,6 +205,20 @@ def test_run_train_primary_layer_from_config(tmp_path):
     run_train(cfg, run)
     oof = pd.read_parquet(run.path / "probes" / "judgebench" / "oof.parquet")
     assert set(oof[oof.model == "shuffled"].layer) == {0}
+
+
+def test_run_train_fits_only_configured_layers(tmp_path):
+    cfg, run, _, _ = _fake_run(tmp_path, layers=[1, 2])
+    run_train(cfg, run)
+    sweep = pd.read_parquet(run.path / "probes" / "judgebench" / "sweep.parquet")
+    assert set(sweep[sweep.model == "probe"].layer) == {1, 2}
+    assert not (run.path / "probes" / "judgebench" / "layer_00_fold0.joblib").exists()
+
+
+def test_run_train_primary_layer_not_in_layers_raises(tmp_path):
+    cfg, run, _, _ = _fake_run(tmp_path, layers=[0, 2])  # primary = 3 // 2 = 1
+    with pytest.raises(ValueError, match=r"primary layer 1 is not in probe.layers \[0, 2\]"):
+        run_train(cfg, run)
 
 
 def test_present_dataset_with_too_few_groups_raises(tmp_path):

@@ -14,7 +14,7 @@ from .config import BOOTSTRAP, RANDOM_DIRS, Config, rng
 from .extract import encode
 from .metrics import group_bootstrap_diff
 from .model import load_model
-from .probe import _load_layer, _n_layers, primary_layer
+from .probe import _load_layer, _n_layers, available_layers, primary_layer
 from .prompts import render
 from .runs import RunDir
 from .steer import (PrefixCache, delta_vector, mean_diff_direction, projection_std, random_directions,
@@ -47,12 +47,12 @@ def plan_settings(gate_passed: bool, cfg: Config) -> list[Setting]:
             for off in cfg.steer.layer_offsets for a in cfg.steer.alphas]
 
 
-def _resolve(settings: list[Setting], primary: int, n_layers: int) -> list[tuple]:
-    """(direction, seed, mode, layer, alpha) with layers clipped and deduplicated; alpha = 0 dropped
-    because the shared unsteered reference stands in for it."""
+def _resolve(settings: list[Setting], primary: int, n_layers: int, available: list[int]) -> list[tuple]:
+    """(direction, seed, mode, layer, alpha) with layers clipped to the model and deduplicated; layers
+    without activations dropped; alpha = 0 dropped because the shared unsteered reference stands in for it."""
     out = {(s.direction, s.seed, s.mode, int(np.clip(primary + s.layer_offset, 0, n_layers - 1)), s.alpha)
            for s in settings if s.alpha != 0}
-    return sorted(out)
+    return sorted(r for r in out if r[3] in available)
 
 
 def fold_directions(cfg: Config, run: RunDir, dataset: str, train: pd.DataFrame, k: int,
@@ -139,7 +139,7 @@ def run_steer(cfg: Config, run: RunDir) -> None:
     gate = json.loads((run.path / "probes" / "gate.json").read_text())
     gate_passed = bool(gate.get("passed")) and not gate.get("skipped")
     n_layers, primary = _n_layers(run), primary_layer(cfg, run)
-    resolved = _resolve(plan_settings(gate_passed, cfg), primary, n_layers)
+    resolved = _resolve(plan_settings(gate_passed, cfg), primary, n_layers, available_layers(cfg, run))
 
     model, tokenizer, meta = load_model(cfg.model)
     run.check_precision(meta.as_dict())

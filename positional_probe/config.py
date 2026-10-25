@@ -41,6 +41,7 @@ class PromptCfg:
 @dataclass(frozen=True)
 class ProbeCfg:
     primary_layer: int | None = None
+    layers: list[int] | None = None  # restrict extraction, the sweep and steering to these; None = all
     n_splits: int = 5
     ridge_alphas: list[float] = field(default_factory=lambda: [float(a) for a in np.logspace(-2, 6, 9)])
     n_boot: int = 2000

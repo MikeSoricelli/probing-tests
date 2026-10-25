@@ -97,7 +97,9 @@ def run_extract(cfg: Config, run: RunDir) -> None:
                          "pair": (int(item.token_x), int(item.token_y)), "too_long": n > max_len})
     keep = sorted((r for r in recs if not r["too_long"]), key=lambda r: r["n_tokens"])
 
-    layers = list(range(meta.n_layers))
+    layers = sorted(cfg.probe.layers) if cfg.probe.layers is not None else list(range(meta.n_layers))
+    if not set(layers) <= set(range(meta.n_layers)):
+        raise ValueError(f"probe.layers {layers} outside the model's {meta.n_layers} layers")
     n_keep = len(keep)
     mm = {(pos, l): np.lib.format.open_memmap(
               run.file(f"activations/{pos}/layer_{l:02d}.npy"), mode="w+", dtype=np.float16,
@@ -116,8 +118,8 @@ def run_extract(cfg: Config, run: RunDir) -> None:
             i = pos_of[(r["item_id"], r["run"])]
             lx[i], ly[i], mass[i] = out.logit_x[j], out.logit_y[j], out.label_mass[j]
         for pos in POSITIONS:
-            for l in layers:
-                mm[(pos, l)][start:start + len(chunk)] = out.acts[pos][:, l]
+            for j_l, l in enumerate(layers):
+                mm[(pos, l)][start:start + len(chunk)] = out.acts[pos][:, j_l]
     for m in mm.values():
         m.flush()
 

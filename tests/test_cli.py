@@ -1,0 +1,88 @@
+import re
+
+import pytest
+
+from positional_probe.cli import STAGES, main
+
+
+def _record(monkeypatch, stage):
+    seen = {}
+    monkeypatch.setitem(STAGES, stage, lambda cfg, run: (seen.update(cfg=cfg, run=run), run.mark_done(stage)))
+    return seen
+
+
+def test_override_flags_map_to_config(monkeypatch, tmp_path):
+    seen = _record(monkeypatch, "extract")
+    main(["extract", "configs/tiny_test.yaml", "--limit", "4", "--model", "x/y", "--quant", "none",
+          "--output-dir", str(tmp_path)])
+    assert seen["cfg"].data.limit == 4 and seen["cfg"].model.name == "x/y"
+    assert seen["cfg"].model.quant == "none" and seen["cfg"].output_dir == str(tmp_path)
+    assert seen["run"].path == tmp_path / "tiny_test"
+
+
+def test_layers_flag_parses_comma_separated_ints(monkeypatch, tmp_path):
+    seen = _record(monkeypatch, "train")
+    assert main(["train", "configs/tiny_test.yaml", "--layers", "0,1", "--output-dir", str(tmp_path)]) == 0
+    assert seen["cfg"].probe.layers == [0, 1]
+
+
+def test_done_stage_is_skipped_unless_forced(monkeypatch, tmp_path, capsys):
+    calls = []
+    monkeypatch.setitem(STAGES, "extract", lambda cfg, run: (calls.append(1), run.mark_done("extract")))
+    args = ["extract", "configs/tiny_test.yaml", "--output-dir", str(tmp_path)]
+    assert main(args) == 0 and main(args) == 0
+    assert len(calls) == 1 and "skip extract: already done" in capsys.readouterr().out
+    assert main(args + ["--force"]) == 0
+    assert len(calls) == 2
+
+
+def test_stale_run_returns_nonzero_with_force_hint(monkeypatch, tmp_path, capsys):
+    monkeypatch.setitem(STAGES, "extract", lambda cfg, run: run.mark_done("extract"))
+    base = ["extract", "configs/tiny_test.yaml", "--output-dir", str(tmp_path)]
+    assert main(base) == 0
+    assert main(base + ["--limit", "4"]) != 0  # different config hash, same run name
+    assert "--force" in capsys.readouterr().err
+
+
+def test_run_chains_stages_in_order(monkeypatch, tmp_path):
+    order = []
+    for stage in STAGES:
+        monkeypatch.setitem(STAGES, stage, lambda cfg, run, s=stage: (order.append(s), run.mark_done(s)))
+    monkeypatch.setattr("positional_probe.cli.build_report", lambda path: order.append("report"))
+    assert main(["run", "configs/tiny_test.yaml", "--output-dir", str(tmp_path)]) == 0
+    assert order == ["extract", "train", "steer", "evaluate", "report"]
+
+
+def test_report_subcommand_needs_only_run_dir(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr("positional_probe.cli.build_report", lambda path: seen.append(path))
+    assert main(["report", str(tmp_path)]) == 0
+    assert seen == [tmp_path]
+
+
+SECTIONS = ["1. Data", "2. Targets", "3. Layer sweep", "4. Gate", "5. Diagnostics", "6. Flags",
+            "7. Generalization", "8. Steering"]
+
+
+@pytest.mark.network
+@pytest.mark.parametrize("layers", [None, "1"], ids=["all-layers", "primary-only"])
+def test_end_to_end_tiny(tmp_path, layers):
+    args = ["run", "configs/tiny_test.yaml", "--limit", "12", "--output-dir", str(tmp_path)]
+    if layers:
+        args += ["--layers", layers]
+    assert main(args) == 0
+    run = tmp_path / "tiny_test"
+    for f in ["logits.parquet", "targets.parquet", "probes/gate.json", "steering/selected.json",
+              "evaluate/verdicts.json", "report.md"]:
+        assert (run / f).exists(), f
+    mtime = (run / "logits.parquet").stat().st_mtime
+    assert main(args) == 0                                                     # resumes: nothing recomputed
+    assert (run / "logits.parquet").stat().st_mtime == mtime
+
+    if layers:
+        assert sorted(p.name for p in (run / "activations" / "last").glob("layer_*.npy")) == ["layer_01.npy"]
+    report = (run / "report.md").read_text()
+    bodies = dict(re.findall(r"^## (.+?)\n(.*?)(?=^## |\Z)", report, flags=re.S | re.M))
+    assert list(bodies) == SECTIONS
+    for title, body in bodies.items():
+        assert body.strip() and "not run" not in body, f"section {title!r} has no real content:\n{body}"

@@ -3,7 +3,7 @@ import json
 import pandas as pd
 import pytest
 
-from positional_probe.sweep import plan_settings, select_settings
+from positional_probe.sweep import Setting, _resolve, plan_settings, select_settings
 
 RESULT_COLUMNS = ["dataset", "fold", "item_id", "run", "direction", "seed", "mode", "layer", "alpha",
                   "logit_x", "logit_y", "label_mass"]
@@ -21,6 +21,13 @@ def test_plan_settings_crosses_offsets_alphas_and_seeds(cfg):
     assert len(s) == (4 + cfg.steer.n_random) * n_off * n_alpha
     assert {x.seed for x in s if x.direction == "random"} == set(range(cfg.steer.n_random))
     assert {x.mode for x in s if x.direction == "random"} == {"fixed"}
+
+
+def test_resolve_drops_layers_that_were_not_extracted():
+    settings = [Setting("mean_diff", 0, "fixed", off, 1.0) for off in (-4, 0, 4)]
+    assert {r[3] for r in _resolve(settings, 5, 12, list(range(12)))} == {1, 5, 9}
+    assert {r[3] for r in _resolve(settings, 5, 12, [5, 9])} == {5, 9}
+    assert {r[3] for r in _resolve(settings, 1, 2, [1])} == {1}  # clipped offsets collapse onto layer 1
 
 
 def test_selection_ignores_reporting_folds_and_respects_constraints(synthetic_results):
