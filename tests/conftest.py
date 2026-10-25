@@ -54,3 +54,11 @@ def item_row(items_df, fake_pool):
     from positional_probe.prompts import assign_labels
     import numpy as np
     return assign_labels(items_df, fake_pool, np.random.default_rng(0)).iloc[0]
+
+
+def render_fixture(tok, filler):
+    """Rendered prompt for a fixed question and labels (Fox/Owl), with `filler` as response X."""
+    from positional_probe.prompts import render
+    row = pd.Series({"question": "Q", "response_x": filler, "response_y": "ry",
+                     "label_x": "Fox", "label_y": "Owl"})
+    return render(row, 1, tok, "v1", True)
