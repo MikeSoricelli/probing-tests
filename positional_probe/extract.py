@@ -53,22 +53,25 @@ def extract_batch(model, tokenizer, rendered: list[Rendered], token_pairs: list[
     mask = enc["attention_mask"]
     position_ids = (mask.cumsum(-1) - 1).clamp(min=0)
     dev = model.device
+    n = len(rendered)
+    pos_idx = torch.tensor(
+        [[mask.shape[1] - 1, _end_token_index(offsets[i], mask[i], r.end_first),
+          _end_token_index(offsets[i], mask[i], r.end_second)] for i, r in enumerate(rendered)],
+        device=dev)  # [B, 3] in the padded frame, ordered as POSITIONS
     out = model(input_ids=enc["input_ids"].to(dev), attention_mask=mask.to(dev),
-                position_ids=position_ids.to(dev), output_hidden_states=True)
-    hs = torch.stack([out.hidden_states[l + 1] for l in layers], dim=2).float().cpu()  # [B, T, L, D]
+                position_ids=position_ids.to(dev), output_hidden_states=True, logits_to_keep=1)
+    rows = torch.arange(n, device=dev)[:, None]
+    hs = torch.stack([out.hidden_states[l + 1][rows, pos_idx] for l in layers], dim=2)  # [B, 3, L, D]
+    hs = hs.float().cpu().numpy().astype(np.float16)
     last_logits = out.logits[:, -1].float()
     probs = torch.softmax(last_logits, dim=-1)
     tx = torch.tensor([p[0] for p in token_pairs], device=last_logits.device)
     ty = torch.tensor([p[1] for p in token_pairs], device=last_logits.device)
-    rows = torch.arange(len(rendered), device=last_logits.device)
-    logit_x = last_logits[rows, tx].cpu().numpy()
-    logit_y = last_logits[rows, ty].cpu().numpy()
-    mass = (probs[rows, tx] + probs[rows, ty]).cpu().numpy()
-    idx = {"last": [hs.shape[1] - 1] * len(rendered)}
-    idx["end_first"] = [_end_token_index(offsets[i], mask[i], r.end_first) for i, r in enumerate(rendered)]
-    idx["end_second"] = [_end_token_index(offsets[i], mask[i], r.end_second) for i, r in enumerate(rendered)]
-    acts = {pos: np.stack([hs[i, t].numpy() for i, t in enumerate(ix)]).astype(np.float16)
-            for pos, ix in idx.items()}
+    r1 = torch.arange(n, device=last_logits.device)
+    logit_x = last_logits[r1, tx].cpu().numpy()
+    logit_y = last_logits[r1, ty].cpu().numpy()
+    mass = (probs[r1, tx] + probs[r1, ty]).cpu().numpy()
+    acts = {pos: hs[:, k] for k, pos in enumerate(POSITIONS)}
     return BatchOut(logit_x, logit_y, mass, acts)
 
 
