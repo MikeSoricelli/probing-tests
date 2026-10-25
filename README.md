@@ -5,7 +5,7 @@ Linear-probe experiments on LLM activations, built as Colab-ready notebooks.
 | Notebook | Status | What it does |
 |---|---|---|
 | [`notebooks/01_truth_probes.ipynb`](notebooks/01_truth_probes.ipynb) | done | Replicates the Geometry of Truth true/false experiments with mean-difference (MM) and logistic-regression (LR) probes: a **detection** accuracy table and a **steering** table. |
-| [`notebooks/02_judge_position_bias.ipynb`](notebooks/02_judge_position_bias.ipynb) | ready | Probes and steers position bias in a pairwise LLM judge (JudgeBench + RewardBench Chat) by running the `positional_probe` package stage by stage. See the [design spec](docs/superpowers/specs/2026-10-25-judge-position-bias-probe-design.md) and [`docs/open_questions.md`](docs/open_questions.md).
+| [`notebooks/02_judge_position_bias.ipynb`](notebooks/02_judge_position_bias.ipynb) | ready | Probes and steers position bias in a pairwise LLM judge (JudgeBench + RewardBench Chat) by running the `positional_probe` package stage by stage. See the [design spec](docs/superpowers/specs/2026-10-25-judge-position-bias-probe-design.md) and [`docs/open_questions.md`](docs/open_questions.md). |
 
 ## Running notebook 01
 

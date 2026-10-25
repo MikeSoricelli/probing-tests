@@ -1,3 +1,5 @@
+import ast
+
 import nbformat
 import pytest
 
@@ -6,13 +8,23 @@ from positional_probe.config import load_config
 from positional_probe.runs import RunDir
 
 
+def _code_trees(nb):
+    for c in nb.cells:
+        if c.cell_type == "code":
+            # magics become `pass` so indented blocks still parse
+            lines = [ln.split(ln.lstrip()[0])[0] + "pass" if ln.lstrip().startswith(("!", "%")) else ln
+                     for ln in c.source.splitlines()]
+            yield ast.parse("\n".join(lines))
+
+
 def test_notebook_structure():
     nb = nbformat.read("notebooks/02_judge_position_bias.ipynb", as_version=4)
     nbformat.validate(nb)
-    src = "\n".join(c.source for c in nb.cells if c.cell_type == "code")
-    for stage in ["extract", "train", "steer", "evaluate"]:
-        assert f'STAGES["{stage}"]' in src
-    assert "def " not in src            # no pipeline logic defined in the notebook
+    nodes = [n for tree in _code_trees(nb) for n in ast.walk(tree)]
+    stages = [n.args[0].value for n in nodes
+              if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "run_stage" and n.args]
+    assert stages == ["extract", "train", "steer", "evaluate"]
+    assert not [n for n in nodes if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]  # no pipeline logic
     assert all(not c.outputs for c in nb.cells if c.cell_type == "code")
 
 
