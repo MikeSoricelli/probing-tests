@@ -58,3 +58,15 @@ def test_zero_d_is_not_consistent():
 def test_item_missing_from_logits_raises():
     with pytest.raises(ValueError, match="i"):
         compute_targets(_logits(1, 0, 0, 1).assign(item_id="other"), ITEMS_X_GOLD)
+
+
+def test_item_with_only_one_run_raises():
+    with pytest.raises(ValueError, match="i"):
+        compute_targets(_logits(1, 0, 0, 1).iloc[:1], ITEMS_X_GOLD)
+
+
+def test_low_label_mass_in_one_run_only_drops():
+    lg = _logits(2, 0, 2, 0)
+    lg.loc[1, "label_mass"] = 0.3
+    t = compute_targets(lg, ITEMS_X_GOLD).iloc[0]
+    assert t.dropped and t.drop_reason == "label_mass"

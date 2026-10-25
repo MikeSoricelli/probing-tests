@@ -12,9 +12,10 @@ def add_run_d(logits: pd.DataFrame) -> pd.DataFrame:
 
 
 def compute_targets(logits: pd.DataFrame, items: pd.DataFrame, min_label_mass: float = 0.5) -> pd.DataFrame:
-    missing = sorted(set(items["item_id"]) - set(logits["item_id"]))
+    have = logits.groupby("item_id")["run"].agg(set)
+    missing = sorted(i for i in items["item_id"] if have.get(i, set()) != {1, 2})
     if missing:
-        raise ValueError(f"items missing from logits: {missing}")
+        raise ValueError(f"items missing run 1 or run 2 in logits: {missing}")
     lg = add_run_d(logits)
     if "drop_reason" not in lg:
         lg["drop_reason"] = None
