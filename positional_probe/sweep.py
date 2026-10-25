@@ -55,8 +55,8 @@ def _resolve(settings: list[Setting], primary: int, n_layers: int) -> list[tuple
     return sorted(out)
 
 
-def _fold_directions(cfg: Config, run: RunDir, dataset: str, train: pd.DataFrame, k: int,
-                     resolved: list[tuple]) -> dict:
+def fold_directions(cfg: Config, run: RunDir, dataset: str, train: pd.DataFrame, k: int,
+                    resolved: list[tuple]) -> dict:
     """(direction, seed, layer) -> (unit direction, s) from fold k's training rows."""
     needed = sorted({(d, s, layer) for d, s, _, layer, _ in resolved})
     rows, y = train.row.to_numpy(), train.p.to_numpy()
@@ -80,31 +80,55 @@ def _fold_directions(cfg: Config, run: RunDir, dataset: str, train: pd.DataFrame
     return out
 
 
+class FoldSteerer(NamedTuple):
+    """Fold k's directions and gate inputs, for steering the fold's held-out rows."""
+    test: pd.DataFrame  # held-out rows of fold k, sorted by row
+    dirs: dict          # (direction, seed, layer) -> (unit direction, s)
+    p_hat: np.ndarray   # primary-layer probe prediction per test row (gated mode)
+    p_std: float        # std of p over the fold's training rows
+
+    def delta(self, i: int, direction: str, seed: int, mode: str, layer: int, alpha: float) -> np.ndarray:
+        """float32 vector subtracted at `layer` for test row i under this setting."""
+        u, s = self.dirs[(direction, seed, layer)]
+        gated = mode == "gated"
+        return delta_vector(mode, alpha, s, u, float(self.p_hat[i]) if gated else None,
+                            self.p_std if gated else None).astype(np.float32)
+
+
+def fold_steerer(cfg: Config, run: RunDir, dataset: str, t: pd.DataFrame, k: int, resolved: list[tuple],
+                 primary: int) -> FoldSteerer:
+    """Directions for `resolved` settings built from fold k's training rows only (no leakage)."""
+    train, test = t[t.fold != k], t[t.fold == k].sort_values("row")
+    dirs = fold_directions(cfg, run, dataset, train, k, resolved)
+    gate_probe = joblib.load(run.path / "probes" / dataset / f"layer_{primary:02d}_fold{k}.joblib")
+    p_hat = gate_probe.predict(_load_layer(run, primary, test.row.to_numpy()))
+    return FoldSteerer(test, dirs, p_hat, float(np.std(train.p.to_numpy())))
+
+
+def prefix_cache(cfg: Config, model, tokenizer, item: pd.Series, run_idx: int) -> PrefixCache:
+    """Prefix KV cache of `item` rendered in run `run_idx`."""
+    rend = render(item, run_idx, tokenizer, cfg.prompt.template, cfg.model.chat_template_fallback)
+    return PrefixCache.build(model, encode(tokenizer, rend.text, return_tensors="pt").input_ids)
+
+
 def _label_readout(logits: torch.Tensor, tx: int, ty: int) -> tuple[float, float, float]:
     probs = torch.softmax(logits, dim=-1)
     return float(logits[tx]), float(logits[ty]), float(probs[tx] + probs[ty])
 
 
 def _steer_fold(cfg, run, model, tokenizer, items_by_id, dataset, t, k, resolved, primary) -> pd.DataFrame:
-    train, test = t[t.fold != k], t[t.fold == k].sort_values("row")
-    dirs = _fold_directions(cfg, run, dataset, train, k, resolved)
-    gate_probe = joblib.load(run.path / "probes" / dataset / f"layer_{primary:02d}_fold{k}.joblib")
-    p_hat = gate_probe.predict(_load_layer(run, primary, test.row.to_numpy()))
-    p_std = float(np.std(train.p.to_numpy()))
+    fs = fold_steerer(cfg, run, dataset, t, k, resolved, primary)
     recs = []
-    for (_, row), ph in zip(test.iterrows(), p_hat):
+    for i, row in enumerate(fs.test.itertuples(index=False)):
         item = items_by_id.loc[row.item_id]
         tx, ty = int(item.token_x), int(item.token_y)
-        rend = render(item, int(row.run), tokenizer, cfg.prompt.template, cfg.model.chat_template_fallback)
-        cache = PrefixCache.build(model, encode(tokenizer, rend.text, return_tensors="pt").input_ids)
+        cache = prefix_cache(cfg, model, tokenizer, item, int(row.run))
         base = {"dataset": dataset, "fold": int(k), "item_id": row.item_id, "run": int(row.run)}
         lx, ly, mass = _label_readout(cache.final_logits(model, None, None), tx, ty)
         recs.append({**base, **REFERENCE, "logit_x": lx, "logit_y": ly, "label_mass": mass})
         for direction, seed, mode, layer, alpha in resolved:
-            u, s = dirs[(direction, seed, layer)]
-            gated = mode == "gated"
-            delta = delta_vector(mode, alpha, s, u, float(ph) if gated else None, p_std if gated else None)
-            lx, ly, mass = _label_readout(cache.final_logits(model, layer, delta.astype(np.float32)), tx, ty)
+            delta = fs.delta(i, direction, seed, mode, layer, alpha)
+            lx, ly, mass = _label_readout(cache.final_logits(model, layer, delta), tx, ty)
             recs.append({**base, "direction": direction, "seed": seed, "mode": mode, "layer": layer,
                          "alpha": alpha, "logit_x": lx, "logit_y": ly, "label_mass": mass})
     return pd.DataFrame(recs, columns=RESULT_COLUMNS)
