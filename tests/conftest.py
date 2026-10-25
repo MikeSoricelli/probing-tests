@@ -17,3 +17,40 @@ def _one_item(gold):
 
 ITEMS_X_GOLD = _one_item("X")
 ITEMS_Y_GOLD = _one_item("Y")
+
+import pytest
+
+from positional_probe.prompts import Label
+
+TINY = "hf-internal-testing/tiny-random-LlamaForCausalLM"
+
+
+@pytest.fixture(scope="session")
+def tok():
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(TINY)
+
+
+@pytest.fixture
+def tok_or_none():
+    return None
+
+
+@pytest.fixture
+def items_df():
+    rows = [[f"i{k}", "judgebench", "gpt", f"g{k}", f"Q{k}", f"rx{k}", f"ry{k}", "X" if k % 2 else "Y", "test"]
+            for k in range(20)]
+    return pd.DataFrame(rows, columns=ITEM_COLUMNS)
+
+
+@pytest.fixture
+def fake_pool():
+    words = ["Owl", "Elm", "Fox", "Oak", "Bay", "Ivy", "Fern", "Moss", "Pine", "Wren"]
+    return [Label(w, 100 + i, w) for i, w in enumerate(words)]
+
+
+@pytest.fixture
+def item_row(items_df, fake_pool):
+    from positional_probe.prompts import assign_labels
+    import numpy as np
+    return assign_labels(items_df, fake_pool, np.random.default_rng(0)).iloc[0]
