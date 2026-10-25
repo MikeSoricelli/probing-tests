@@ -6,12 +6,12 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from .config import Config, load_config
+from .config import Config, LayerSelectionError, check_layers, load_config
 from .evaluate import run_evaluate
 from .extract import run_extract
 from .probe import run_train
 from .report import build_report
-from .runs import RunDir, StaleRunError
+from .runs import PrecisionMismatchError, RunDir, StaleRunError
 from .sweep import run_steer
 
 # The single stage registry; the notebook runs stages through it too.
@@ -84,16 +84,31 @@ def main(argv: list[str] | None = None) -> int:
         print(f"report: {build_report(args.run_dir)}")
         return 0
 
-    cfg = load_config(args.config, _overrides(args))
+    overrides = _overrides(args)
+    cfg = load_config(args.config, overrides)
+    if cfg.probe.layers is not None:
+        # Validate before any stage (and any GPU work); the model's depth is checked again in extract.
+        try:
+            layers = check_layers(cfg.probe.layers, cfg.probe.primary_layer)
+        except LayerSelectionError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        cfg = load_config(args.config, {**overrides, "probe.layers": layers})  # canonical form for the hash
     run = RunDir(cfg, force=args.force)
     stages = list(STAGES) if args.command == "run" else [args.command]
+    stage = stages[0]
     try:
         for stage in stages:
             run_stage(stage, cfg, run, force=args.force)
     except StaleRunError as e:
-        print(f"error: {e}\nPass --force to recompute this run with the current config.", file=sys.stderr)
+        print(f"error: {e}", file=sys.stderr)  # the message names --force
         return 1
-    except StageOrderError as e:
+    except PrecisionMismatchError as e:
+        print(f"error in stage '{stage}': {e}\nThe loaded model does not match the one extract recorded "
+              f"in {run.path}; re-run extract with --force (it recomputes everything downstream), or use "
+              "the recorded model/quant/dtype.", file=sys.stderr)
+        return 1
+    except (StageOrderError, LayerSelectionError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     if args.command == "run":

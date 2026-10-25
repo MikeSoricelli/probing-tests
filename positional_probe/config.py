@@ -106,5 +106,30 @@ def config_hash(cfg: Config) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()[:12]
 
 
+class LayerSelectionError(ValueError):
+    """probe.layers cannot serve the run: empty, out of range, or missing the primary layer."""
+
+
+def check_layers(layers: list[int], primary: int | None, n_layers: int | None = None) -> list[int]:
+    """Validated layer selection, deduplicated and sorted.
+
+    `primary` is checked to be among the layers when known (cfg.probe.primary_layer, or n_layers // 2
+    once the model is loaded); the upper range bound is checked when n_layers is known.
+    """
+    out = sorted(set(int(l) for l in layers))
+    if not out:
+        raise LayerSelectionError("probe.layers is empty; list at least the primary layer, or omit it for all layers")
+    upper = n_layers if n_layers is not None else float("inf")
+    bad = [l for l in out if not 0 <= l < upper]
+    if bad:
+        bound = f"[0, {n_layers})" if n_layers is not None else "[0, n_layers)"
+        raise LayerSelectionError(f"probe.layers {bad} outside the model's layers {bound}")
+    if primary is not None and primary not in out:
+        raise LayerSelectionError(
+            f"probe.layers {out} does not include the primary layer {primary}, which the gate and steering "
+            "need; add it to the layers or set probe.primary_layer to one of them")
+    return out
+
+
 def rng(cfg: Config, purpose: int) -> np.random.Generator:
     return np.random.default_rng([cfg.seed, purpose])

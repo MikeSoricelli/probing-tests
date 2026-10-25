@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from positional_probe.config import LABELS, Config, rng
+from positional_probe.config import LABELS, Config, LayerSelectionError, check_layers, rng
 from positional_probe.data import load_items
 from positional_probe.model import load_model
 from positional_probe.prompts import (
@@ -76,11 +76,18 @@ def extract_batch(model, tokenizer, rendered: list[Rendered], token_pairs: list[
 
 
 def run_extract(cfg: Config, run: RunDir) -> None:
+    if cfg.probe.layers is not None:  # fail before loading the model where the config alone decides
+        check_layers(cfg.probe.layers, cfg.probe.primary_layer)
     model, tokenizer, meta = load_model(cfg.model)
-    if (run.path / "metadata.json").exists():
-        run.check_precision(meta.as_dict())
-    else:
-        run.write_metadata(meta.as_dict())
+    # Checked against the loaded model's depth before any forward pass.
+    primary = cfg.probe.primary_layer if cfg.probe.primary_layer is not None else meta.n_layers // 2
+    if not 0 <= primary < meta.n_layers:
+        raise LayerSelectionError(f"primary layer {primary} outside the model's layers [0, {meta.n_layers})")
+    layers = (check_layers(cfg.probe.layers, primary, meta.n_layers) if cfg.probe.layers is not None
+              else list(range(meta.n_layers)))
+    # Extract regenerates every precision-dependent artifact (and the CLI clears downstream markers),
+    # so provenance is rewritten, never compared: a forced re-extract may change model, quant or config.
+    run.write_metadata(meta.as_dict())
 
     prefix = generation_prefix(tokenizer, cfg.model.chat_template_fallback)
     pool = build_label_pool(tokenizer, label_candidates(cfg), prefix)
@@ -97,9 +104,6 @@ def run_extract(cfg: Config, run: RunDir) -> None:
                          "pair": (int(item.token_x), int(item.token_y)), "too_long": n > max_len})
     keep = sorted((r for r in recs if not r["too_long"]), key=lambda r: r["n_tokens"])
 
-    layers = sorted(cfg.probe.layers) if cfg.probe.layers is not None else list(range(meta.n_layers))
-    if not set(layers) <= set(range(meta.n_layers)):
-        raise ValueError(f"probe.layers {layers} outside the model's {meta.n_layers} layers")
     n_keep = len(keep)
     mm = {(pos, l): np.lib.format.open_memmap(
               run.file(f"activations/{pos}/layer_{l:02d}.npy"), mode="w+", dtype=np.float16,

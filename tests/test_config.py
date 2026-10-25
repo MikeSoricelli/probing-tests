@@ -30,3 +30,37 @@ def test_rng_purposes_independent():
     cfg = load_config("configs/tiny_test.yaml")
     assert rng(cfg, LABELS).integers(1e9) != rng(cfg, FOLDS).integers(1e9)
     assert rng(cfg, LABELS).integers(1e9) == rng(cfg, LABELS).integers(1e9)
+
+
+def test_default_alpha_grid_is_the_8b_grid(tmp_path):
+    p = tmp_path / "c.yaml"
+    p.write_text("name: x\nmodel:\n  name: m\n")
+    assert load_config(p).steer.alphas == [-8, -4, -2, -1, 0, 1, 2, 4, 8]
+
+
+def test_check_layers_rules():
+    import pytest
+
+    from positional_probe.config import LayerSelectionError, check_layers
+    assert check_layers([3, 1, 3], None) == [1, 3]                      # deduplicated and sorted
+    with pytest.raises(LayerSelectionError, match="empty"):
+        check_layers([], None)
+    with pytest.raises(LayerSelectionError, match="primary layer 2"):
+        check_layers([0, 1], 2)
+    with pytest.raises(LayerSelectionError, match="outside"):
+        check_layers([0, 4], None, n_layers=4)
+    with pytest.raises(LayerSelectionError, match="outside"):
+        check_layers([-1, 2], None)
+    assert check_layers([1, 2], 2, n_layers=4) == [1, 2]
+
+
+def test_pyproject_transformers_floor_and_readme_versions():
+    import re
+    import tomllib
+    from pathlib import Path
+
+    deps = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+    assert "transformers>=4.56" in deps
+    readme = Path("README.md").read_text()
+    assert re.search(r"torch 2\.14\.1", readme) and re.search(r"transformers 5\.20\.2", readme)
+    assert re.search(r"Python 3\.12", readme)

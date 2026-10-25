@@ -49,3 +49,24 @@ def test_extract_shapes_and_resume(tmp_path):
     a = np.load(run.file("activations/last/layer_00.npy"))
     assert a.shape[0] == len(idx) and a.dtype == np.float16 and set(idx.run) == {1, 2}
     assert run.stage_done("extract")
+
+
+def _fake_load_model(n_layers):
+    from positional_probe.model import ModelMeta
+
+    def fake(cfg):
+        return None, None, ModelMeta(cfg.name, "none", cfg.dtype, n_layers, 16)  # no forward pass possible
+    return fake
+
+
+@pytest.mark.parametrize("overrides, message", [
+    ({"probe.layers": [0]}, "primary layer 2"),                         # primary = n_layers // 2 = 2
+    ({"probe.layers": [2, 4]}, "outside"),
+    ({"probe.primary_layer": 7}, "primary layer 7"),
+])
+def test_run_extract_checks_layers_right_after_model_load(tmp_path, monkeypatch, overrides, message):
+    from positional_probe.config import LayerSelectionError
+    monkeypatch.setattr("positional_probe.extract.load_model", _fake_load_model(4))
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), **overrides})
+    with pytest.raises(LayerSelectionError, match=message):
+        run_extract(cfg, RunDir(cfg))
