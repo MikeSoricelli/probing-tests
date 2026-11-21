@@ -4,3 +4,7 @@ results/
 geometry-of-truth/
 .env
 .DS_Store
+runs/
+*.egg-info/
+.venv/
+.superpowers/

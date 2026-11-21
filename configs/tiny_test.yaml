@@ -1,0 +1,17 @@
+name: tiny_test
+model:
+  name: hf-internal-testing/tiny-random-LlamaForCausalLM
+  quant: none
+  dtype: float32
+  chat_template_fallback: true
+data:
+  limit: 12
+prompt:
+  min_label_mass: 0.0
+probe:
+  n_splits: 2
+  n_boot: 50
+steer:
+  alphas: [-1, 0, 1]
+  n_random: 1
+  selection_folds: [0]

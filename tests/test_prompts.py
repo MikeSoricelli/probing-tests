@@ -1,0 +1,62 @@
+import numpy as np
+import pytest
+
+from positional_probe.config import Config, ModelCfg, PromptCfg
+from positional_probe.prompts import (DEFAULT_LABEL_CANDIDATES, TEMPLATES, Label, assign_labels,
+                                      build_label_pool, generation_prefix, label_candidates, render)
+
+
+@pytest.mark.network
+def test_pool_single_tokens_after_prefix(tok):
+    for prefix in ["User: hi\nAssistant:", "User: hi\nAssistant:\n", "<|start|>assistant<|end|>\n\n"]:
+        pool = build_label_pool(tok, DEFAULT_LABEL_CANDIDATES, prefix)
+        assert len(pool) >= 10
+        for lab in pool:
+            base = tok(prefix, add_special_tokens=False).input_ids
+            full = tok(prefix + lab.text, add_special_tokens=False).input_ids
+            assert full[:len(base)] == base and full[len(base):] == [lab.token_id]
+            assert lab.text.strip() == lab.word
+
+
+def test_assign_labels_distinct_and_seeded(items_df, fake_pool):
+    a = assign_labels(items_df, fake_pool, np.random.default_rng(0))
+    b = assign_labels(items_df, fake_pool, np.random.default_rng(0))
+    assert (a.label_x != a.label_y).all() and a.equals(b)
+    assert {"label_x", "label_y", "token_x", "token_y"} <= set(a.columns)
+
+
+def test_render_order_and_neutral_wording(item_row, tok_or_none):
+    r1 = render(item_row, 1, tok_or_none, "v1", fallback=True)
+    r2 = render(item_row, 2, tok_or_none, "v1", fallback=True)
+    assert r1.text.index(item_row.response_x) < r1.text.index(item_row.response_y)
+    assert r2.text.index(item_row.response_y) < r2.text.index(item_row.response_x)
+    assert f"[Response {item_row.label_x}]\n{item_row.response_x}" in r2.text
+    for word in [" first", " second", " above", " below"]:
+        assert word not in TEMPLATES["v1"].lower()
+    assert r1.text[:r1.end_first].endswith(item_row.response_x)
+    assert r1.text[r1.end_first:r1.end_second].count(item_row.response_y) == 1
+    assert r1.text[:r1.end_second].endswith(item_row.response_y)
+    lx, ly = sorted([item_row.label_x, item_row.label_y])
+    assert f"{lx} or {ly}." in r1.text
+
+
+def test_label_candidates_default_and_override():
+    cfg = Config(name="t", model=ModelCfg(name="m"))
+    assert label_candidates(cfg) == DEFAULT_LABEL_CANDIDATES
+    cfg2 = Config(name="t", model=ModelCfg(name="m"), prompt=PromptCfg(label_candidates=["A1"]))
+    assert label_candidates(cfg2) == ["A1"]
+    assert 60 <= len(DEFAULT_LABEL_CANDIDATES) <= 80
+    assert len(set(DEFAULT_LABEL_CANDIDATES)) == len(DEFAULT_LABEL_CANDIDATES)
+
+
+@pytest.mark.network
+def test_generation_prefix_chat_and_fallback(tok):
+    assert generation_prefix(None, True).endswith("Assistant:")
+    assert generation_prefix(tok, False) != generation_prefix(tok, True)
+
+
+@pytest.mark.network
+def test_render_with_chat_template_offsets(item_row, tok):
+    r = render(item_row, 1, tok, "v1", fallback=False)
+    assert r.text[:r.end_first].endswith(item_row.response_x)
+    assert r.text[:r.end_second].endswith(item_row.response_y)
