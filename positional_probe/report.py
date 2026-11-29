@@ -5,6 +5,7 @@ Every section reads its own files and degrades to a one-line "not available" not
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import matplotlib
@@ -19,7 +20,9 @@ from .targets import add_run_d, budget_breaches, eps_sensitivity  # noqa: E402
 
 DROP_REASONS = ("near_tie", "tie", "label_mass", "too_long")
 OKABE_ITO = ("#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00", "#56B4E9", "#000000")
-DEBUG_MARKERS = ("3B", "3.2")
+DEBUG_MODEL = re.compile(r"(?<![\d.])3B\b|Llama-3\.2", re.IGNORECASE)
+VLLM_NOTE = ("Generation engine is vLLM: the positive-rate reference and the ceiling come from the vLLM "
+             "readouts, while steering before/after uses the HF baseline (`hf-unsteered`).")
 DEFAULT_BUDGET = 0.05
 
 
@@ -134,7 +137,7 @@ def _selection_pc(run: Path) -> pd.DataFrame | None:
     r = add_run_d(results[(results.set == "selection") & results.item_id.isin(kept)])
     if r.empty:
         return None
-    wide = r.pivot_table(index=["setting_id", "item_id"], columns="run", values="d")
+    wide = r.pivot_table(index=["setting_id", "item_id"], columns="run", values="d").dropna()
     pc = (np.sign(wide[1]) * np.sign(wide[2]) < 0).groupby(level="setting_id").mean().rename("pc")
     meta = r.drop_duplicates("setting_id").set_index("setting_id")[["direction", "seed", "mode", "layer", "alpha"]]
     out = meta.join(pc).reset_index()
@@ -221,9 +224,6 @@ def _labels(run: Path, cfg: dict) -> str:
     sweep = _read_json(run / "probes" / "sweep.json")
     if sweep:
         parts.append(f"Pool positive rate used by the probe: {sweep['positive_rate']:.3f}.")
-    if (cfg.get("generate") or {}).get("engine") == "vllm":
-        parts.append("Generation engine is vLLM: the positive-rate reference and the ceiling come from the vLLM "
-                     "readouts, while steering before/after uses the HF baseline (`hf-unsteered`).")
     diag = _read_json(run / "probes" / "diagnostics.json")
     if diag and diag.get("eps_sensitivity"):
         eps = pd.DataFrame(diag["eps_sensitivity"])
@@ -242,6 +242,8 @@ def _sampled(run: Path) -> str:
     if not v or not v.get("sampled_check"):
         return _unavailable("evaluate/verdicts.json")
     s = v["sampled_check"]
+    if s.get("rs") is None:
+        return _unavailable("sampled readouts (no sampled rows in logits.parquet)")
     cols = ["rs", "n_rows", "k", "off_format_rate", "majority_flip_share", "n_greedy_positive"]
     return ("Repetition stability (RS) of sampled readouts, and the share of greedy-positive pairs whose "
             "majority-vote verdicts still differ between the orders.\n\n"
@@ -353,13 +355,10 @@ def _steering(run: Path, cfg: dict, gate_passed: bool | None) -> str:
         parts.append(_cosines(sel))
         rows = [{"setting": k, **(v or {"setting_id": "infeasible"})} for k, v in sel["settings"].items()]
         parts += ["Selected settings (highest selection-set PC among feasible ones):",
-                  md_table(pd.DataFrame(rows)[["setting", "setting_id", "layer", "alpha", "pc"]]
-                           if rows else pd.DataFrame())]
-    if (cfg.get("generate") or {}).get("engine") == "vllm":
-        agree = (ver or {}).get("vllm_hf_agreement")
-        parts.append("Generation engine is vLLM: the positive-rate reference and ceiling come from the vLLM "
-                     "readouts, while steering before/after uses the HF baseline (`hf-unsteered`)."
-                     + (f" vLLM/HF readout agreement: {agree:.3f}." if agree is not None else ""))
+                  md_table(pd.DataFrame(rows).reindex(columns=["setting", "setting_id", "layer", "alpha", "pc"]))]
+    agree = (ver or {}).get("vllm_hf_agreement")
+    if agree is not None:
+        parts.append(f"vLLM/HF readout agreement on the steering sets: {agree:.3f}.")
     if table is not None:
         cols = ["set", "setting_id", "pc", "positive_rate", "pf", "accuracy", "ceiling_accuracy", "label_mass",
                 "mean_reasoning_tokens", "hit_limit_rate", "n_pairs"]
@@ -395,9 +394,11 @@ def build_report(run_path) -> Path:
     gate_passed = (bool(gate["passed"]) if gate and "passed" in gate
                    else ver.get("gate_passed") if ver else None)
     lines = []
-    if any(m in name for m in DEBUG_MARKERS):
+    if DEBUG_MODEL.search(name):
         lines += [f"> **debug run — not a finding** (model `{name}`).", ""]
     lines += [f"# Position-bias probe report: {cfg.get('name') or run.name}", "", f"Model: `{name}`", ""]
+    if (cfg.get("generate") or {}).get("engine") == "vllm":
+        lines += [f"> {VLLM_NOTE}", ""]
     sections = [("1. Data and drops", lambda: _data(run, cfg)), ("2. Labels and yield", lambda: _labels(run, cfg)),
                 ("3. Sampled check", lambda: _sampled(run)), ("4. Probe sweep", lambda: _sweep(run)),
                 ("5. Gate", lambda: _gate(run)), ("6. Diagnostics", lambda: _diagnostics(run)),

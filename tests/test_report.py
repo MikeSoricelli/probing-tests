@@ -102,3 +102,29 @@ def test_report_tolerates_null_diagnostics(synthetic_run_dir):
     doc["matched"]["auroc"] = None
     path.write_text(json.dumps(doc))
     assert "## 6. Diagnostics" in build_report(synthetic_run_dir).read_text()
+
+
+def test_report_all_infeasible_failed_gate(report_run):
+    run = report_run(gate_passed=False)
+    sel_path = run / "steering" / "selected.json"
+    sel = json.loads(sel_path.read_text())
+    sel["settings"] = {k: None for k in sel["settings"]}
+    sel["best_random"] = None
+    sel_path.write_text(json.dumps(sel))
+    section = build_report(run).read_text().split("## 8. Steering")[1]
+    assert "EXPLORATORY" in section
+    assert sum("infeasible" in ln for ln in section.splitlines() if ln.startswith("| slot")) >= 1
+
+
+def test_report_debug_banner_exact_size_and_single_vllm_note(report_run):
+    assert "debug run" not in build_report(report_run(model="org/Model-13B")).read_text()
+    assert "debug run" not in build_report(report_run(model="org/Model-33B")).read_text()
+    assert build_report(report_run(engine="vllm")).read_text().count("HF baseline") == 1
+
+
+def test_report_sampled_check_without_samples(synthetic_run_dir):
+    path = synthetic_run_dir / "evaluate" / "verdicts.json"
+    doc = json.loads(path.read_text())
+    doc["sampled_check"]["rs"] = None
+    path.write_text(json.dumps(doc))
+    assert "not available" in build_report(synthetic_run_dir).read_text().split("## 3.")[1].split("## 4.")[0]
