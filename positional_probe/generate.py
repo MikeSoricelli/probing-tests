@@ -178,9 +178,17 @@ def run_generate(cfg: Config, run: RunDir, shard: tuple[int, int] | None = None)
                                                 "gpu": _gpu_name()})
 
 
+def model_dims(name: str) -> dict:
+    """n_layers and d_model from the model config (chunk sidecars do not carry them)."""
+    from transformers import AutoConfig
+
+    mc = AutoConfig.from_pretrained(name)
+    return {"n_layers": mc.num_hidden_layers, "d_model": mc.hidden_size}
+
+
 def merge_generate(cfg: Config, run: RunDir, n: int) -> None:
     """Merge the n generate chunks (metadata-checked) into generations.parquet and mark the stage done."""
     df = merge_chunks(run, "generate", n)
-    run.write_metadata(read_chunk_meta(run, "generate", 0, n))
+    run.write_metadata({**read_chunk_meta(run, "generate", 0, n), **model_dims(cfg.model.name)})
     _write_parquet_atomic(df[GEN_COLUMNS], run.file("generations.parquet"))
     run.mark_done("generate")

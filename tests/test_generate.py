@@ -148,3 +148,27 @@ def test_decode_steps_inside_generate_are_steered(tiny):
     assert len(decode) >= 2 * 4  # each of the two batches has max_new_tokens - 1 decode steps
     for idx, pre, post in decode:
         torch.testing.assert_close(post[:, 0] - pre[:, 0], deltas[idx], atol=1e-4, rtol=1e-4)
+
+
+def test_merge_generate_records_model_dims(tmp_path, monkeypatch):
+    """Chunk sidecars carry no n_layers/d_model, so the merge must write them (probe defaults depend on them)."""
+    import json
+    from types import SimpleNamespace
+
+    import transformers
+
+    from positional_probe.generate import merge_generate
+    from positional_probe.shard import write_chunk
+
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path)})
+    run = RunDir(cfg)
+    for k in (0, 1):
+        write_chunk(run, "generate", k, 2, pd.DataFrame([{c: None for c in GEN_COLUMNS}]),
+                    {"model": cfg.model.name, "quant": "none", "dtype": "float32", "engine": "hf",
+                     "config_hash": run.hash, "n_layers": 2, "d_model": 16})
+    monkeypatch.setattr(transformers.AutoConfig, "from_pretrained",
+                        lambda name: SimpleNamespace(num_hidden_layers=7, hidden_size=48))
+    merge_generate(cfg, run, 2)
+    meta = json.loads((run.path / "metadata.json").read_text())
+    assert meta["n_layers"] == 7 and meta["d_model"] == 48
+    assert meta["model"] == cfg.model.name and meta["quant"] == "none"

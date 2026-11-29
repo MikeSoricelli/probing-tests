@@ -8,7 +8,7 @@ import pandas as pd
 
 from positional_probe.config import Config
 from positional_probe.generate import (
-    GEN_COLUMNS, build_items, encode, model_max_len, prompt_table, sampled_selection)
+    GEN_COLUMNS, build_items, encode, model_dims, model_max_len, prompt_table, sampled_selection)
 from positional_probe.prompts import parse_written_verdict, truncate_generation
 from positional_probe.runs import RunDir, _gpu_name
 from positional_probe.shard import _write_parquet_atomic, merge_chunks, read_chunk_meta, shard_items, write_chunk
@@ -111,10 +111,7 @@ def run_generate_vllm(cfg: Config, run: RunDir, shard: tuple[int, int]) -> None:
 def merge_generate_vllm(cfg: Config, run: RunDir, n: int) -> None:
     """Merge the n vLLM chunks (metadata-checked) into generations.parquet and mark `generate` done."""
     df = merge_chunks(run, STAGE, n)
-    from transformers import AutoConfig
-
-    mc = AutoConfig.from_pretrained(cfg.model.name)  # same metadata keys as the HF path (for check_precision)
-    run.write_metadata({**read_chunk_meta(run, STAGE, 0, n), "n_layers": mc.num_hidden_layers,
-                        "d_model": mc.hidden_size})
+    # Same metadata keys as the HF path (for check_precision and the probe's layer defaults).
+    run.write_metadata({**read_chunk_meta(run, STAGE, 0, n), **model_dims(cfg.model.name)})
     _write_parquet_atomic(df[GEN_COLUMNS], run.file("generations.parquet"))
     run.mark_done("generate")
