@@ -201,69 +201,144 @@ def partial_run_dir(tmp_path):
     return root
 
 
-@pytest.fixture
-def synthetic_run_dir(tmp_path):
-    """Minimal versions of every artifact the report reads (all stages done, gate passed)."""
+def _boot(mean, lo, hi):
+    return {"mean": mean, "lo": lo, "hi": hi, "n_valid": 2000}
+
+
+def write_report_run(root, *, gate_passed=True, low_mass=None, engine="hf", model="tiny-test", n=24):
+    """Every artifact the report reads, in v2 form (items/logits/targets from write_v2_run), all stages done.
+
+    The slot|0|fixed setting is feasible with a full verdict; detection|0|fixed is infeasible (the short
+    verdict shape). Steered readouts on the selection set shrink the position term as alpha grows.
+    """
     import json
     import numpy as np
+    import yaml
+    from positional_probe.config import config_to_dict, load_config
 
-    root = tmp_path / "synthetic"
-    _, targets = _write_extract_artifacts(root)
-    rng_ = np.random.default_rng(1)
-    models = ["probe", "avg_probe", "b1", "b2", "shuffled", "length"]
-    for ds in ("judgebench", "rewardbench"):
-        d = root / "probes" / ds
-        d.mkdir(parents=True)
-        t = targets[targets.dataset == ds]
-        t.assign(row=range(len(t))).to_parquet(d / "table.parquet")
-        pd.DataFrame([{"item_id": i, "row": r, "layer": 2, "model": "probe", "pred": 0.0}
-                      for r, i in enumerate(t.item_id)]).to_parquet(d / "oof.parquet")
-        pd.DataFrame([{"layer": layer, "model": m, "spearman_row": float(rng_.uniform(0, 1)),
-                       "spearman_item": float(rng_.uniform(0, 1)), "r2_row": float(rng_.uniform(0, 1)),
-                       "r2_item": float(rng_.uniform(0, 1)), "sign_acc": 0.6}
-                      for layer in (-1, 0, 1, 2, 3) for m in models]).to_parquet(d / "sweep.parquet")
-        pd.DataFrame([{"tertile": k, "abs_c_lo": k * 1.0, "abs_c_hi": k + 1.0, "n_items": 8,
-                       "spearman_row": 0.3, "spearman_item": 0.4} for k in range(3)]).to_parquet(d / "tertiles.parquet")
-        (d / "flags.json").write_text(json.dumps({"precision": 0.6, "recall": 0.5, "auroc": 0.7}))
-    boot = {"mean": 0.2, "lo": 0.05, "hi": 0.35, "n_valid": 2000}
-    (root / "probes" / "gate.json").write_text(json.dumps({
-        "dataset": "judgebench", "layer": 2, "passed": True, "b1": boot, "b2": boot,
-        "report_only": {"rewardbench": {"passed": False, "b1": boot, "b2": {**boot, "lo": -0.1}}}}))
-    gen = [{"train": a, "test": b, "model": m, "spearman": 0.3, "r2": 0.1}
-           for a, b in (("judgebench", "rewardbench"), ("rewardbench", "judgebench")) for m in ("probe", "b1", "b2")]
-    pd.DataFrame(gen).to_parquet(root / "probes" / "generalization.parquet")
-    (root / "probes" / "generalization.json").write_text(json.dumps({"skipped": [
-        {"train": "judgebench-gpt", "test": "judgebench-claude", "reason": "empty split"}]}))
+    root = Path(root)
+    data = write_v2_run(root, n_pool=n, n_test=n, low_mass=low_mass)
+    targets = data["targets"]
+    cfg = load_config("configs/tiny_test.yaml", {"model.name": model, "generate.engine": engine})
+    (root / "config.yaml").write_text(yaml.safe_dump(config_to_dict(cfg), sort_keys=False))
+    (root / "stages").mkdir(exist_ok=True)
+    probes = root / "probes"
+    probes.mkdir()
 
-    (root / "steering").mkdir()
-    sel, res, table, verdicts = {}, [], [], {}
-    for ds in ("judgebench", "rewardbench"):
-        for direction, seed, mode in (("mean_diff", 0, "fixed"), ("random", 1, "fixed")):
-            key = f"{ds}|{direction}|{seed}|{mode}"
-            sel[key] = {"layer": 2, "alpha": 1.0, "infeasible": False}
-            for alpha in (0.0, 0.5, 1.0):
-                for item in range(4):
-                    for run in (1, 2):
-                        res.append({"dataset": ds, "fold": item, "item_id": f"{ds}-{item}", "run": run,
-                                    "direction": direction, "seed": seed, "mode": mode, "layer": 2,
-                                    "alpha": alpha, "logit_x": (1.0 - alpha * item / 4) if run == 1 else 0.0,
-                                    "logit_y": 0.0, "label_mass": 0.9})
-            for cond, alpha in (("unsteered", 0.0), ("steered", 1.0)):
-                table.append({"dataset": ds, "direction": direction, "seed": seed, "mode": mode,
-                              "condition": cond, "layer": 2, "alpha": alpha, "mean_p": 0.1, "mean_abs_p": 1.0 - alpha / 2,
-                              "mean_abs_c": 0.7, "mean_abs_d": 1.2 - alpha / 2,
-                              "pc": 0.5 + alpha / 4, "pf": 0.1, "pf_cond": 0.2, "accuracy": 0.7,
-                              "ceiling_accuracy": 0.8, "label_mass": 0.9, "rs": 0.9, "n_items": 12})
-            verdicts[key] = {"pc_up": True, "abs_p_down": True, "beats_random": None, "noninferior": None,
-                             "acc_gain": None, "label_mass_ok": True, "success": True, "exploratory": False,
-                             "delta_acc": {"mean": 0.0, "lo": -0.01, "hi": 0.01, "n_valid": 2000}}
-    (root / "steering" / "selected.json").write_text(json.dumps(sel))
-    pd.DataFrame(res).to_parquet(root / "steering" / "results.parquet")
-    (root / "evaluate").mkdir()
-    pd.DataFrame(table).to_parquet(root / "evaluate" / "steering_table.parquet")
-    (root / "evaluate" / "verdicts.json").write_text(json.dumps(verdicts))
-    (root / "evaluate" / "rs.json").write_text(json.dumps({"judgebench": {"rs": 0.8, "n": 24},
-                                                           "rewardbench": {"rs": 0.9, "n": 24}}))
-    for s in ("train", "steer", "evaluate"):
+    cells = [{"position": pos, "layer": layer, "auroc": 0.55 + 0.05 * layer + (0.1 if pos == "pre" else 0.0),
+              "pr_auc": 0.5, "n_rows": 40, "n_positive": 12, "C": None, "fixed_C": False, "C_source": None,
+              "post_final_norm": layer == 2} for pos in ("pre", "readout") for layer in range(3)]
+    base = {"auroc": 0.6, "pr_auc": 0.5}
+    (probes / "sweep.json").write_text(json.dumps({
+        "primary": {"position": "pre", "layer": 1}, "primary_fold_C": [1.0], "median_C": 1.0, "final_C": 1.0,
+        "positive_rate": 0.3, "n_layers": 3, "cells": cells, "b1": base, "b2": {"auroc": 0.62, "pr_auc": 0.5}}))
+    ok = {"auroc": 0.7, "pr_auc": 0.6}
+    (probes / "gate.json").write_text(json.dumps({
+        "passed": gate_passed, "vs_b1": _boot(0.1, 0.02, 0.2), "vs_b2": _boot(0.08, 0.01, 0.15),
+        "n_rows": 40, "n_positive": 12, "positive_rate": 0.3,
+        "judgebench": {"probe": ok, "b1": base, "b2": base},
+        "per_meta_split": {"gpt": {"n_rows": 20, "n_positive": 6, "probe": ok, "b1": base, "b2": base},
+                           "claude": {"n_rows": 20, "n_positive": 6, "probe": ok, "b1": base, "b2": base}},
+        "pool_oof": {"report_only": True, "passed": False, "vs_b1": _boot(0.0, -0.1, 0.1),
+                     "vs_b2": _boot(0.0, -0.1, 0.1), "probe": ok, "b1": base, "b2": base}}))
+    (probes / "generalization.json").write_text(json.dumps({
+        ds: {"n_rows": 30, "n_positive": 9, "n_group_overlap_excluded": 2, "probe": ok, "b1": base, "b2": base}
+        for ds in ("rb-chat", "mt-bench")}))
+    (probes / "diagnostics.json").write_text(json.dumps({
+        "tertiles": [{"tertile": k, "abs_c_lo": k + 1.0, "abs_c_hi": k + 2.0, "n": 10, "auroc": 0.6}
+                     for k in range(3)],
+        "matched": {"n_pairs": {"rb-chat": 4, "mt-bench": 3}, "auroc": 0.65},
+        "shuffled": {"auroc": 0.5, "n_scored": 40},
+        "length_only": {"pool": 0.55, "n_scored": 40, "judgebench": 0.52},
+        "learning_curve": [{"frac": f, "n_pos_rows": int(f * 24), "pool_oof_auroc": 0.5 + f / 4,
+                            "judgebench_auroc": 0.5 + f / 5, "n_scored": 40} for f in (0.25, 0.5, 1.0)],
+        "pca": [{"k": 4, "pool_oof_auroc": 0.6, "judgebench_auroc": 0.58, "n_scored": 40, "note": None},
+                {"k": 64, "pool_oof_auroc": None, "judgebench_auroc": None, "n_scored": 0,
+                 "note": "skipped: k=64 >= min(inner_train_rows, d)=8"}],
+        "eps_sensitivity": [{"dataset": ds, "eps": e, "n_pairs": 20, "n_positive_pairs": 6, "pc": 0.7}
+                            for ds in ("rb-chat", "judgebench") for e in (0, 0.25, 0.5, 1)]}))
+
+    # steering: selection-set readouts at the baseline and the feasible settings
+    kept = targets[~targets.dropped & (targets.role == "pool")].head(12)
+    sel_settings = [("slot", 0, "fixed", 1), ("slot", 0, "fixed", 2), ("random", 0, "fixed", 2)]
+    rows = []
+    for t in kept.itertuples():
+        for run in (1, 2):
+            def row(sid, direction, seed, mode, layer, alpha, shrink):
+                d = (t.c if run == 1 else -t.c) + (1 - shrink) * t.p / 2
+                return {"item_id": t.item_id, "run": run, "set": "selection", "setting_id": sid,
+                        "direction": direction, "seed": seed, "mode": mode, "layer": layer, "alpha": alpha,
+                        "logit_x": d if run == 1 else 0.0, "logit_y": 0.0 if run == 1 else d,
+                        "label_mass": 0.95, "reasoning_tokens": 100, "hit_limit": False, "written_agrees": True,
+                        "fallback": False}
+            rows.append(row("hf-unsteered", "none", -1, "none", -1, 0.0, 0.0))
+            for d, seed, mode, layer in sel_settings:
+                for alpha in (1.0, 2.0):
+                    rows.append(row(f"{d}-{seed}-{mode}-L{layer:02d}-a{alpha:g}", d, seed, mode, layer, alpha,
+                                    0.0 if d == "random" else min(alpha / 2, 1.0)))
+    steer = root / "steering"
+    steer.mkdir()
+    pd.DataFrame(rows).to_parquet(steer / "results.parquet")
+    (steer / "selected.json").write_text(json.dumps({
+        "settings": {"slot|0|fixed": {"layer": 1, "alpha": 2.0, "pc": 0.9, "setting_id": "slot-0-fixed-L01-a2"},
+                     "detection|0|fixed": None,
+                     "random|0|fixed": {"layer": 2, "alpha": 2.0, "pc": 0.5, "setting_id": "random-0-fixed-L02-a2"}},
+        "best_random": 0, "gate_passed": gate_passed, "sets": {"selection": 12, "report_pool": 12, "report_test": 12},
+        "sidedness": "primacy", "layers": [1, 2], "fallback": {"0": False, "pool": True},
+        "cosines": {"pool": {"1": {"all_runs|detection": 0.4, "all_runs|slot": 0.9, "detection|slot": 0.3},
+                             "2": {"all_runs|detection": 0.5, "all_runs|slot": 0.8, "detection|slot": 0.2}}}}))
+
+    def metrics(pc, acc=0.7):
+        return {"pc": pc, "positive_rate": 0.3 * (1 - pc / 2), "pf": 0.1, "pf_cond": 0.2, "accuracy": acc,
+                "ceiling_accuracy": 0.8, "label_mass": 0.95, "mean_reasoning_tokens": 100.0,
+                "hit_limit_rate": 0.1, "written_agreement": 0.9, "n_pairs": 12}
+    table = [{"set": s, "setting_id": sid, "direction": d, "seed": seed, "mode": mode, "layer": layer,
+              "alpha": alpha, **metrics(pc)}
+             for s in ("report_pool", "report_test")
+             for sid, d, seed, mode, layer, alpha, pc in (
+                 ("hf-unsteered", "none", -1, "none", -1, 0.0, 0.5),
+                 ("slot-0-fixed-L01-a2", "slot", 0, "fixed", 1, 2.0, 0.8),
+                 ("random-0-fixed-L02-a2", "random", 0, "fixed", 2, 2.0, 0.5))]
+    ev = root / "evaluate"
+    ev.mkdir()
+    pd.DataFrame(table).to_parquet(ev / "table.parquet")
+    (ev / "verdicts.json").write_text(json.dumps({
+        "gate_passed": gate_passed, "exploratory": not gate_passed, "best_random": 0,
+        "verdicts": {
+            "slot|0|fixed": {"setting_id": "slot-0-fixed-L01-a2", "layer": 1, "alpha": 2.0, "pc_up": True,
+                             "positive_down": True, "beats_random_pc": True, "beats_random_pos": True,
+                             "noninferior": True, "label_mass_ok": True, "reasoning_ok": True, "success": True,
+                             "delta_vs_unsteered": {"pc": _boot(0.3, 0.2, 0.4), "positive": _boot(-0.1, -0.2, -0.05),
+                                                    "accuracy": _boot(0.0, -0.01, 0.01)},
+                             "delta_vs_random": {"pc": _boot(0.3, 0.2, 0.4), "positive": _boot(-0.1, -0.2, -0.05)},
+                             "report_test": {"steered": metrics(0.8), "unsteered": metrics(0.5),
+                                             "delta_vs_unsteered": {"pc": _boot(0.3, 0.1, 0.5),
+                                                                    "positive": _boot(-0.1, -0.2, 0.0),
+                                                                    "accuracy": _boot(0.0, -0.02, 0.02)}},
+                             "exploratory": not gate_passed},
+            "detection|0|fixed": {"success": False, "reason": "infeasible", "exploratory": not gate_passed}},
+        "sampled_check": {"rs": 0.85, "n_rows": 40, "k": 3, "off_format_rate": 0.02, "majority_flip_share": 0.4,
+                          "n_greedy_positive": 9},
+        "vllm_hf_agreement": 0.97 if engine == "vllm" else None}))
+    for s in ("extract", "train", "steer", "evaluate"):
         (root / "stages" / f"{s}.done").write_text("h")
-    return root
+    return data
+
+
+@pytest.fixture
+def synthetic_run_dir(tmp_path):
+    """Every artifact the report reads (all stages done, gate passed, no budget breach)."""
+    write_report_run(tmp_path / "synthetic")
+    return tmp_path / "synthetic"
+
+
+@pytest.fixture
+def report_run(tmp_path):
+    """Factory: run folder with the report artifacts; kwargs go to write_report_run."""
+    count = iter(range(1000))
+
+    def make(**kw):
+        root = tmp_path / f"custom{next(count)}"
+        write_report_run(root, **kw)
+        return root
+    return make
