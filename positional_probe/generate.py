@@ -115,6 +115,19 @@ def _rows(table: pd.DataFrame, labels: dict[str, tuple[str, str]], outs, setting
     return rows
 
 
+def sampled_selection(cfg: Config, items: pd.DataFrame, keep: pd.DataFrame):
+    """(chosen item ids, generator) for the sampled check.
+
+    The selection is global (identical on every shard and for both engines); callers filter it to their
+    shard afterwards, and draw per-sample seeds from the returned generator.
+    """
+    gen = rng(cfg, SAMPLED)
+    pool_ids = sorted(set(items[items.role == "pool"].item_id) & set(keep.item_id))
+    n_chosen = min(cfg.eval.sampled_n, len(pool_ids))
+    chosen = {pool_ids[i] for i in gen.choice(len(pool_ids), size=n_chosen, replace=False)}
+    return chosen, gen
+
+
 def run_generate(cfg: Config, run: RunDir, shard: tuple[int, int] | None = None) -> None:
     """Greedy generations for every kept prompt plus the sampled check.
 
@@ -135,11 +148,7 @@ def run_generate(cfg: Config, run: RunDir, shard: tuple[int, int] | None = None)
     keep = table[~table.too_long].reset_index(drop=True)
     g = cfg.generate
 
-    # The sampled selection is global (same on every shard); only afterwards is it filtered to the shard.
-    gen = rng(cfg, SAMPLED)
-    pool_ids = sorted(set(items[items.role == "pool"].item_id) & set(keep.item_id))
-    n_chosen = min(cfg.eval.sampled_n, len(pool_ids))
-    chosen = {pool_ids[i] for i in gen.choice(len(pool_ids), size=n_chosen, replace=False)}
+    chosen, gen = sampled_selection(cfg, items, keep)
     if shard is not None:
         k, n = shard
         per_item = keep.groupby("item_id").n_prompt_tokens.max()

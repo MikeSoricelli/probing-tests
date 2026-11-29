@@ -24,6 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 quant = ["bitsandbytes"]
+vllm = ["vllm"]
 dev = ["pytest", "nbformat", "nbconvert", "ipykernel"]
 
 [tool.setuptools]
@@ -31,4 +32,7 @@ packages = ["positional_probe"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["network: tests that need network access (model/dataset downloads)"]
+markers = [
+    "network: tests that need network access (model/dataset downloads)",
+    "gpu: tests that need a CUDA GPU (and vllm)",
+]

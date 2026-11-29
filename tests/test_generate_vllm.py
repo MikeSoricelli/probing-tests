@@ -1,0 +1,115 @@
+import subprocess
+import sys
+
+import pandas as pd
+import pytest
+
+from positional_probe.config import load_config
+from positional_probe.generate import GEN_COLUMNS, prompt_table, sampled_selection
+from positional_probe.generate_vllm import STAGE, merge_generate_vllm, vllm_requests
+from positional_probe.runs import RunDir
+from positional_probe.shard import write_chunk
+
+
+def _table():
+    return pd.DataFrame({"item_id": ["a", "a", "b", "b"], "run": [1, 2, 1, 2], "prompt": list("wxyz"),
+                         "n_prompt_tokens": 1, "too_long": False})
+
+
+def test_vllm_requests_params():
+    cfg = load_config("configs/tiny_test.yaml")
+    reqs = vllm_requests(_table(), cfg, sampled_ids={"b"}, seed=7)
+    assert [p for p, _ in reqs] == list("wxyz") + ["y", "z"]
+    for _, kw in reqs[:4]:
+        assert kw["temperature"] == 0 and kw["stop"] == ["Final verdict"] and "n" not in kw
+        assert kw["max_tokens"] == cfg.generate.max_new_tokens
+    for _, kw in reqs[4:]:
+        assert kw["n"] == 3 and kw["temperature"] == cfg.eval.sampled_temperature and kw["seed"] == 7
+        assert kw["stop"] == ["Final verdict"]
+
+
+def test_vllm_import_isolated():
+    code = ("import sys, positional_probe.cli, positional_probe.generate_vllm\n"
+            "assert 'vllm' not in sys.modules")
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_generate_vllm_requires_vllm_engine(capsys):
+    from positional_probe.cli import main
+    assert main(["generate-vllm", "configs/tiny_test.yaml", "--gpus", "2"]) == 1
+    assert "--engine vllm" in capsys.readouterr().err
+
+
+def test_engine_flag_changes_config_hash(tmp_path):
+    from positional_probe.cli import _overrides, _parser
+    args = _parser().parse_args(["extract", "configs/tiny_test.yaml", "--engine", "vllm"])
+    cfg = load_config("configs/tiny_test.yaml", _overrides(args))
+    assert cfg.generate.engine == "vllm"
+    assert cfg.generate.engine != load_config("configs/tiny_test.yaml").generate.engine
+
+
+def test_generate_vllm_cli_launches_and_merges(tmp_path, monkeypatch):
+    import positional_probe.cli as cli
+    order = []
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), "generate.engine": "vllm"})
+    run = RunDir(cfg)
+
+    def fake_launch(stage, config_path, n, overrides):
+        order.append(("launch", stage, n))
+        for k in range(n):
+            df = pd.DataFrame([{c: None for c in GEN_COLUMNS}])
+            write_chunk(run, stage, k, n, df, {"engine": "vllm", "config_hash": run.hash})
+
+    monkeypatch.setattr(cli, "launch_workers", fake_launch)
+    monkeypatch.setitem(cli.PREPARE, STAGE, lambda c, r: order.append("prepare"))
+    rc = cli.main(["generate-vllm", "configs/tiny_test.yaml", "--engine", "vllm", "--gpus", "2",
+                   "--output-dir", str(tmp_path)])
+    assert rc == 0 and order == ["prepare", ("launch", STAGE, 2)]
+    assert run.stage_done("generate")
+    assert len(pd.read_parquet(run.file("generations.parquet"))) == 2
+
+
+def test_generate_vllm_single_gpu_in_process(tmp_path, monkeypatch):
+    import positional_probe.cli as cli
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), "generate.engine": "vllm"})
+    run = RunDir(cfg)
+    seen = []
+
+    def fake_worker(c, r, shard):
+        seen.append(shard)
+        write_chunk(r, STAGE, 0, 1, pd.DataFrame([{c_: None for c_ in GEN_COLUMNS}]),
+                    {"engine": "vllm", "config_hash": r.hash})
+
+    monkeypatch.setitem(cli.PREPARE, STAGE, lambda c, r: None)
+    monkeypatch.setitem(cli.SHARDABLE, STAGE, (fake_worker, merge_generate_vllm))
+    assert cli.generate_vllm(cfg, run, 1, "configs/tiny_test.yaml", {}) is True
+    assert seen == [(0, 1)] and run.stage_done("generate")
+
+
+@pytest.mark.network
+def test_vllm_and_hf_prompts_identical(tmp_path):
+    from transformers import AutoTokenizer
+    cfg = load_config("configs/tiny_test.yaml")
+    tok = AutoTokenizer.from_pretrained(cfg.model.name)
+    run = RunDir(cfg, root=tmp_path)
+    table = prompt_table(cfg, run, tok)
+    items = pd.read_parquet(run.file("items.parquet"))
+    hf_prompts = table.prompt.tolist()  # the HF path feeds exactly these strings to generate_hf
+    keep = table[~table.too_long]
+    chosen, _ = sampled_selection(cfg, items, keep)
+    reqs = vllm_requests(keep, cfg, chosen)
+    assert [p for p, _ in reqs[:len(keep)]] == keep.prompt.tolist()
+    assert all(p.encode() == q.encode() for (p, _), q in zip(reqs, keep.prompt.tolist()))
+    assert set(keep.prompt) <= set(hf_prompts)
+    assert chosen <= set(items.item_id)
+
+
+@pytest.mark.gpu
+def test_vllm_schema(tmp_path):
+    from positional_probe.cli import main
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), "generate.engine": "vllm",
+                                                  "data.limit": 2})
+    assert main(["generate-vllm", "configs/tiny_test.yaml", "--engine", "vllm", "--limit", "2",
+                 "--output-dir", str(tmp_path)]) == 0
+    gens = pd.read_parquet(RunDir(cfg).file("generations.parquet"))
+    assert list(gens.columns) == GEN_COLUMNS and (gens.engine == "vllm").all()

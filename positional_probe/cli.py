@@ -10,6 +10,7 @@ from .config import Config, LayerSelectionError, check_layers, load_config
 from .evaluate import run_evaluate
 from .extract import run_extract
 from .generate import merge_generate, prepare_generate, run_generate
+from .generate_vllm import STAGE as VLLM_STAGE, merge_generate_vllm, run_generate_vllm
 from .probe import run_train
 from .report import build_report
 from .runs import PrecisionMismatchError, RunDir, StaleRunError
@@ -29,9 +30,12 @@ STAGES: dict[str, Callable[[Config, RunDir], None]] = {
 # Later tasks register extract/steer/evaluate here.
 SHARDABLE: dict[str, tuple[Callable, Callable]] = {
     "generate": (run_generate, merge_generate),
+    # vLLM generation: its own worker/chunk name so `_worker` can dispatch it; merge marks "generate" done.
+    VLLM_STAGE: (run_generate_vllm, merge_generate_vllm),
 }
 # Optional launcher-side step run once before workers start (e.g. writing shared inputs).
-PREPARE: dict[str, Callable[[Config, RunDir], None]] = {"generate": prepare_generate}
+PREPARE: dict[str, Callable[[Config, RunDir], None]] = {"generate": prepare_generate,
+                                                        VLLM_STAGE: prepare_generate}
 
 
 class StageOrderError(RuntimeError):
@@ -78,6 +82,28 @@ def run_sharded(name: str, cfg: Config, run: RunDir, gpus: int, config_path: Pat
     SHARDABLE[name][1](cfg, run, gpus)
 
 
+def generate_vllm(cfg: Config, run: RunDir, gpus: int, config_path: Path, overrides: dict,
+                  force: bool = False) -> bool:
+    """vLLM generation over `gpus` GPUs (one engine each); with 1 GPU the worker runs in-process.
+
+    Returns False if the generate stage was already done. Marks `generate` done via the merge.
+    """
+    if not force and run.stage_done("generate"):
+        print("skip generate: already done")
+        return False
+    print(f"generate (vllm, {gpus} gpu{'s' if gpus != 1 else ''}): running")
+    if gpus > 1:
+        run_sharded(VLLM_STAGE, cfg, run, gpus, config_path, overrides, force=force)
+    else:
+        if force:
+            clear_chunks(run, VLLM_STAGE)
+        PREPARE[VLLM_STAGE](cfg, run)
+        SHARDABLE[VLLM_STAGE][0](cfg, run, shard=(0, 1))
+        SHARDABLE[VLLM_STAGE][1](cfg, run, 1)
+    run.clear_done(list(STAGES))  # downstream stages were built on the old generations
+    return True
+
+
 def _shard_arg(text: str) -> tuple[int, int]:
     try:
         k, n = (int(x) for x in text.split("/"))
@@ -97,7 +123,7 @@ def _layers(text: str) -> list[int]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m positional_probe")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", *STAGES):
+    for name in ("run", *STAGES, "generate-vllm"):
         p = sub.add_parser(name)
         p.add_argument("config", type=Path)
         p.add_argument("--force", action="store_true", help="recompute stages that are already done")
@@ -106,6 +132,7 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--quant", help="override model.quant")
         p.add_argument("--layers", type=_layers, help="comma-separated layers to extract, probe and steer")
         p.add_argument("--output-dir", help="override output_dir (parent of the run folder)")
+        p.add_argument("--engine", choices=("hf", "vllm"), help="override generate.engine")
         p.add_argument("--gpus", type=int, default=1, help="shard GPU stages over this many GPUs")
     w = sub.add_parser("_worker")  # internal: one shard of a stage, launched by --gpus
     w.add_argument("stage", choices=sorted(SHARDABLE))
@@ -118,7 +145,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _overrides(args: argparse.Namespace) -> dict:
     flags = {"model.name": args.model, "data.limit": args.limit, "model.quant": args.quant,
-             "probe.layers": args.layers, "output_dir": args.output_dir}
+             "probe.layers": args.layers, "output_dir": args.output_dir, "generate.engine": args.engine}
     return {k: v for k, v in flags.items() if v is not None}
 
 
@@ -147,7 +174,19 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         overrides = {**overrides, "probe.layers": layers}  # canonical form for the hash
         cfg = load_config(args.config, overrides)
+    if args.command == VLLM_STAGE and cfg.generate.engine != "vllm":
+        print(f"error: generate-vllm needs generate.engine == 'vllm' but the resolved config has "
+              f"{cfg.generate.engine!r}; set generate.engine: vllm in the config or pass --engine vllm",
+              file=sys.stderr)
+        return 1
     run = RunDir(cfg, force=args.force)
+    if args.command == VLLM_STAGE:
+        try:
+            generate_vllm(cfg, run, args.gpus, args.config, overrides, args.force)
+        except (StaleRunError, ShardError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        return 0
     stages = list(STAGES) if args.command == "run" else [args.command]
     stage = stages[0]
     try:
