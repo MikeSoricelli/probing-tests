@@ -1,249 +1,200 @@
 import json
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.model_selection import GridSearchCV, GroupKFold
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GridSearchCV, StratifiedGroupKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import Ridge
 
-from positional_probe.config import load_config
-from positional_probe.metrics import spearman
-from positional_probe.probe import (average_runs, dataset_table, fit_ridge, gate, gpt_to_claude_split,
-                                    make_folds, oof_predict, run_gate_and_generalization, run_train)
-from positional_probe.runs import RunDir
-from positional_probe.targets import compute_targets
+from conftest import write_v2_run
+from positional_probe import probe
+from positional_probe.metrics import auroc
+from positional_probe.probe import b1_features, b2_features, fit_logistic, make_folds, pool_table, run_train
+from positional_probe.targets import DropBudgetError
 
-
-@pytest.fixture
-def synthetic():
-    """Rows = 2 runs per item, one group per item; X = noise + snr * p[:, None] * u."""
-    def make(n_items=60, d=40, snr=1.0, twins_identical=False, seed=0):
-        g = np.random.default_rng(seed)
-        u = np.zeros(d); u[0] = 1.0
-        p = g.normal(size=n_items)
-        y = np.repeat(p, 2)
-        groups = np.repeat(np.arange(n_items), 2)
-        if twins_identical:
-            # pure-noise X duplicated across twins, y independent of X
-            X = np.repeat(g.normal(size=(n_items, d)), 2, axis=0)
-        else:
-            X = g.normal(size=(2 * n_items, d)) + snr * y[:, None] * u
-        return X, y, groups
-    return make
+GRID = [float(c) for c in np.logspace(-4, 2, 7)]
 
 
-def test_folds_keep_groups_and_twins_together():
-    groups = np.repeat(np.arange(20), 2)
-    f = make_folds(groups, 5, np.random.default_rng(0), dataset="jb")
-    for g in range(20):
-        assert len(set(f[groups == g])) == 1
-    assert set(f) == set(range(5))
+def _planted(n=400, d=64, pos_rate=0.1, snr=3.0, seed=0):
+    """Rows in pairs (one group per pair); pos_rate of rows are positive, at most one per pair."""
+    g = np.random.default_rng(seed)
+    n_pairs = n // 2
+    groups = np.repeat(np.arange(n_pairs), 2)
+    y = np.zeros(n, dtype=int)
+    pos_pairs = g.choice(n_pairs, int(n * pos_rate), replace=False)
+    y[2 * pos_pairs + g.integers(0, 2, len(pos_pairs))] = 1
+    u = g.normal(size=d)
+    u /= np.linalg.norm(u)
+    X = g.normal(size=(n, d)) + snr * y[:, None] * u
+    strata = np.zeros(n_pairs, bool)
+    strata[pos_pairs] = True
+    return X, y, groups, strata
+
+
+def _oof(X, y, groups, folds):
+    score = np.full(len(y), np.nan)
+    for k in np.unique(folds):
+        te = folds == k
+        score[te] = fit_logistic(X[~te], y[~te], groups[~te], GRID).predict_proba(X[te])[:, 1]
+    return score
+
+
+# ---------------------------------------------------------------- folds and fitting
+
+@pytest.mark.parametrize("seed", range(5))
+def test_folds_keep_pairs_and_spread_positives(seed):
+    g = np.random.default_rng(seed)
+    pair_groups = np.repeat([f"g{i}" for i in range(25)], 2)  # 50 pairs, two per group_key
+    strata = np.zeros(50, bool)
+    strata[2 * g.choice(25, 5, replace=False)] = True  # 5 positive pairs, in different groups
+    folds = make_folds(pair_groups, strata, 5, np.random.default_rng(seed), dataset="pool")
+    assert len(folds) == 50 and set(folds) == set(range(5))
+    assert pd.Series(folds).groupby(pair_groups).nunique().max() == 1
+    for k in range(5):
+        assert strata[folds == k].sum() >= 1
+
+
+def test_folds_deterministic_for_generator():
+    groups, strata = np.arange(30) // 2, np.arange(30) % 4 == 0
+    a = make_folds(groups, strata, 3, np.random.default_rng(7), dataset="pool")
+    b = make_folds(groups, strata, 3, np.random.default_rng(7), dataset="pool")
+    np.testing.assert_array_equal(a, b)
 
 
 def test_too_few_groups_clear_error():                         # Review Focus 4
     with pytest.raises(ValueError, match=r"jb: only 3 groups"):
-        make_folds(np.array([0, 0, 1, 1, 2, 2]), 5, np.random.default_rng(0), dataset="jb")
+        make_folds(np.array([0, 0, 1, 1, 2, 2]), np.zeros(6, bool), 5, np.random.default_rng(0), dataset="jb")
 
 
-def test_inner_cv_is_grouped(synthetic):
-    # twins are identical rows and y is noise: an inner CV that splits twins rewards memorizing
-    # (small alpha), a grouped one does not, so grouping must pick a strictly larger alpha
-    alphas = list(np.logspace(-2, 6, 9))
-    for seed in range(5):
-        X, y, groups = synthetic(twins_identical=True, seed=seed)
-        grouped = fit_ridge(X, y, groups, alphas).named_steps["ridge"].alpha
-        twins_split = fit_ridge(X, y, np.arange(len(y)), alphas).named_steps["ridge"].alpha
-        assert grouped > 1e-2
-        assert grouped > twins_split
+def test_logistic_recovers_planted_direction():
+    X, y, groups, strata = _planted()
+    pair_folds = make_folds(np.unique(groups), strata, 5, np.random.default_rng(0), dataset="s")
+    folds = pair_folds[groups]
+    assert auroc(_oof(X, y, groups, folds), y) > 0.8
+    y_shuf = np.random.default_rng(1).permutation(y)
+    assert abs(auroc(_oof(X, y_shuf, groups, folds), y_shuf) - 0.5) < 0.1
 
 
-def test_probe_recovers_signal_and_beats_shuffled(synthetic):
-    X, y, groups = synthetic(snr=3.0)
-    folds = make_folds(groups, 5, np.random.default_rng(0), dataset="s")
-    pred, _ = oof_predict(lambda a, b, g: fit_ridge(a, b, g, [1, 10, 100]), X, y, groups, folds)
-    assert spearman(pred, y) > 0.6
-    perm = np.repeat(np.random.default_rng(1).permutation(y[::2]), 2)
-    pred_s, _ = oof_predict(lambda a, b, g: fit_ridge(a, b, g, [1, 10, 100]), X, perm, groups, folds)
-    assert spearman(pred_s, y) < spearman(pred, y) - 0.4
+@pytest.mark.parametrize("seed", range(3))
+def test_inner_cv_no_twin_leak(seed):
+    # twins share most of their activation; grouping must keep them in one inner fold
+    g = np.random.default_rng(seed)
+    X, y, groups, _ = _planted(n=160, d=10, pos_rate=0.2, snr=1.0, seed=seed)
+    X = X + 3 * np.repeat(g.normal(size=(80, 10)), 2, axis=0)
+    est = make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000))
+    ref = GridSearchCV(est, {"logisticregression__C": GRID}, scoring="roc_auc",
+                       cv=StratifiedGroupKFold(min(5, len(np.unique(groups))))).fit(X, y, groups=groups)
+    model = fit_logistic(X, y, groups, GRID)
+    assert model.named_steps["logisticregression"].C == ref.best_params_["logisticregression__C"]
+    np.testing.assert_allclose(model.decision_function(X), ref.best_estimator_.decision_function(X), rtol=1e-6)
 
 
-def test_average_runs():
-    X = np.array([[0., 2.], [2., 0.], [5., 5.], [7., 7.]]); ids = np.array(["a", "a", "b", "b"])
-    Xa, u = average_runs(X, ids)
-    np.testing.assert_allclose(Xa, [[1., 1.], [6., 6.]])
-    assert list(u) == ["a", "b"]
+def test_fit_logistic_skips_one_class_inner_folds_and_first_best_wins():
+    # constant X: every C gives the same AUROC, so the first C wins; one group holds every positive,
+    # so every inner fold has one class in validation or training and is skipped (never a crash)
+    X = np.ones((26, 3))
+    y = np.zeros(26, int)
+    y[:6] = 1
+    groups = np.concatenate([np.zeros(6, int), np.repeat(np.arange(1, 11), 2)])
+    model = fit_logistic(X, y, groups, [0.1, 1.0, 10.0])
+    assert model.named_steps["logisticregression"].C == 0.1
 
 
-@pytest.mark.parametrize("n,d,snr", [(30, 80, 1.0), (40, 25, 0.5), (24, 200, 0.2)])
-def test_fast_ridge_matches_gridsearch(synthetic, n, d, snr):
-    X, y, groups = synthetic(n_items=n, d=d, snr=snr, seed=n + d)
-    groups = groups // 3  # several items per group, uneven sizes
-    alphas = list(np.logspace(-2, 6, 9))
-    ref = GridSearchCV(make_pipeline(StandardScaler(), Ridge()), {"ridge__alpha": alphas},
-                       cv=GroupKFold(min(5, len(np.unique(groups)))),
-                       scoring="neg_mean_squared_error").fit(X, y, groups=groups)
-    fast = fit_ridge(X, y, groups, alphas)
-    assert fast.named_steps["ridge"].alpha == ref.best_params_["ridge__alpha"]
-    Xt = np.random.default_rng(9).normal(size=(17, d))
-    np.testing.assert_allclose(fast.predict(Xt), ref.best_estimator_.predict(Xt), rtol=1e-6, atol=1e-8)
+def test_fit_logistic_pipeline_and_pca():
+    X, y, groups, _ = _planted(n=120, d=12, pos_rate=0.2)
+    m = fit_logistic(X, y, groups, [1.0], pca_k=4)
+    assert list(m.named_steps) == ["standardscaler", "pca", "logisticregression"]
+    assert m.named_steps["pca"].n_components == 4
+    lr = m.named_steps["logisticregression"]
+    assert lr.class_weight == "balanced" and lr.max_iter == 2000
+    assert list(fit_logistic(X, y, groups, [1.0]).named_steps) == ["standardscaler", "logisticregression"]
 
 
-# ---------------------------------------------------------------- run-folder integration
-
-N_LAYERS, D_MODEL = 3, 12
-
-
-def _split(ds, k):
-    """Judgebench splits: k < 10 alternate gpt/claude within shared groups, 10-21 gpt, 22+ claude."""
-    if ds != "judgebench":
-        return "test"
-    return ("claude" if k % 2 else "gpt") if k < 10 else ("gpt" if k < 22 else "claude")
+def test_baseline_features():
+    d = np.array([1.5, -2.0])
+    np.testing.assert_allclose(b1_features(d), [[1.5, 1.5], [-2.0, 2.0]])
+    b2 = b2_features(d, [0.95, 0.9], [100, 200], [False, True], [500, 600], [10, -5])
+    np.testing.assert_allclose(b2, [[1.5, 1.5, 0.95, 100, 0, 500, 10], [-2.0, 2.0, 0.9, 200, 1, 600, -5]])
 
 
-def _fake_run(tmp_path, n_jb=30, n_rb=20, primary_layer=None, datasets=None, jb_splits=False, layers=None):
-    overrides = {"output_dir": str(tmp_path), "probe.n_splits": 3, "probe.ridge_alphas": [1.0, 100.0]}
-    if layers is not None:
-        overrides["probe.layers"] = layers
-    if primary_layer is not None:
-        overrides["probe.primary_layer"] = primary_layer
-    if datasets is not None:
-        overrides["data.datasets"] = datasets
-    cfg = load_config("configs/tiny_test.yaml", overrides)
-    run = RunDir(cfg)
-    g = np.random.default_rng(0)
-    rows = []
-    for ds, n in (("judgebench", n_jb), ("rewardbench", n_rb)):
-        for k in range(n):
-            rows.append({"item_id": f"{ds}-{k}", "dataset": ds, "source": "s", "group_key": f"{ds}-g{k // 2}",
-                         "question": "q", "response_x": "x" * int(g.integers(5, 50)),
-                         "response_y": "y" * int(g.integers(5, 50)), "gold": "X" if k % 2 else "Y",
-                         "meta_split": _split(ds, k) if jb_splits else "test", "label_x": "Fox", "label_y": "Owl", "token_x": 1, "token_y": 2})
-    items = pd.DataFrame(rows)
-    lrows = []
-    for it in items.itertuples():
-        bias, gap = g.normal(), g.normal()
-        mass = 0.1 if it.item_id == "judgebench-0" else 0.95  # one dropped item
-        # run 1: d1 = lx - ly = gap + bias/2 ; run 2: d2 = ly - lx = -gap + bias/2
-        lrows.append({"item_id": it.item_id, "run": 1, "logit_x": gap + bias / 2, "logit_y": 0.0,
-                      "label_mass": mass, "n_tokens": 100 + len(it.response_x), "drop_reason": None})
-        lrows.append({"item_id": it.item_id, "run": 2, "logit_x": 0.0, "logit_y": -gap + bias / 2,
-                      "label_mass": mass, "n_tokens": 101 + len(it.response_y), "drop_reason": None})
-    logits = pd.DataFrame(lrows)
-    logits["drop_reason"] = logits["drop_reason"].astype(object)
-    targets = compute_targets(logits, items, 0.5)
-    items.to_parquet(run.file("items.parquet"))
-    logits.to_parquet(run.file("logits.parquet"))
-    targets.to_parquet(run.file("targets.parquet"))
-    # activation rows in a shuffled order, with p written along a direction
-    order = g.permutation(len(logits))
-    idx = logits.iloc[order][["item_id", "run"]].reset_index(drop=True)
-    idx.insert(0, "row", np.arange(len(idx)))
-    idx.to_parquet(run.file("activations/index.parquet"))
-    p = targets.set_index("item_id")["p"].reindex(idx.item_id).to_numpy()
-    for l in range(N_LAYERS):
-        a = g.normal(size=(len(idx), D_MODEL)) + (l + 1) * p[:, None] * np.eye(D_MODEL)[0]
-        np.save(run.file(f"activations/last/layer_{l:02d}.npy"), a.astype(np.float16))
-    # mirrors RunDir.write_metadata, which does not record n_layers: the layer count comes from the files
-    run.file("metadata.json").write_text(json.dumps({"model": "m", "quant": "none", "dtype": "float32"}))
-    return cfg, run, targets, idx
+# ---------------------------------------------------------------- run-folder tables
+
+POOL_COLUMNS = ["row", "item_id", "run", "group_key", "dataset", "y", "slot_run", "d", "label_mass",
+                "reasoning_tokens", "hit_limit", "n_prompt_tokens", "len_diff", "fold"]
 
 
-def test_dataset_table_rows_folds_and_lengths(tmp_path):
-    cfg, run, targets, idx = _fake_run(tmp_path)
-    t = dataset_table(run, "judgebench")
-    assert {"row", "item_id", "run", "group_key", "p", "d", "label_mass", "consistent", "abs_c",
-            "len_first", "len_second", "fold", "meta_split", "n_tokens"} <= set(t.columns)
-    assert "judgebench-0" not in set(t.item_id) and len(t) == 2 * 29
+def test_pool_table_rows_labels_and_folds(v2_run):
+    cfg, run, data = v2_run(low_mass=("rb-chat", 2))
+    t = pool_table(run)
+    assert list(t.columns) == POOL_COLUMNS
+    targets = data["targets"]
+    kept = targets[(targets.role == "pool") & ~targets.dropped]
+    assert len(kept) == 78 and len(t) == 2 * len(kept) and set(t.item_id) == set(kept.item_id)
+    assert set(t.dataset) == {"rb-chat", "mt-bench"}
+    # rows point at the right activation index entries
+    m = t.merge(data["index"], on="row", suffixes=("", "_idx"))
+    assert (m.item_id == m.item_id_idx).all() and (m.run == m.run_idx).all()
+    # per-run label, d, slot and lengths
+    tg, items = kept.set_index("item_id"), data["items"].set_index("item_id")
+    for r in t.itertuples():
+        assert r.y == (tg.y1[r.item_id] if r.run == 1 else tg.y2[r.item_id])
+        assert r.d == pytest.approx(tg.d1[r.item_id] if r.run == 1 else tg.d2[r.item_id])
+        assert r.slot_run == ("first" if r.d > 0 else "second")
+        lx, ly = len(items.response_x[r.item_id]), len(items.response_y[r.item_id])
+        assert r.len_diff == (lx - ly if r.run == 1 else ly - lx)
+    assert t.y.sum() == kept.y1.sum() + kept.y2.sum() and t.y.dtype == bool
+    # folds: one per pair and per group_key, every fold used, positives spread
     assert set(t.fold) == {0, 1, 2}
     assert t.groupby("group_key").fold.nunique().max() == 1
-    # rows point at the right activation index entries
-    m = t.merge(idx, on="row", suffixes=("", "_idx"))
-    assert (m.item_id == m.item_id_idx).all() and (m.run == m.run_idx).all()
-    items = pd.read_parquet(run.file("items.parquet")).set_index("item_id")
-    r = t.iloc[0]
-    first, second = ("response_x", "response_y") if r.run == 1 else ("response_y", "response_x")
-    assert r.len_first == len(items.loc[r.item_id, first]) and r.len_second == len(items.loc[r.item_id, second])
-    # d is first-minus-second, so d1 + d2 == p
-    assert np.allclose(t.groupby("item_id").d.sum(), t.groupby("item_id").p.first())
-    pd.testing.assert_frame_equal(t, dataset_table(run, "judgebench"))  # deterministic
-    pd.testing.assert_frame_equal(t, pd.read_parquet(run.file("probes/judgebench/table.parquet")))
+    assert (t.groupby("fold").y.sum() > 0).all()
+    pd.testing.assert_frame_equal(t, pool_table(run))  # deterministic
+    pd.testing.assert_frame_equal(t, pd.read_parquet(run.path / "probes" / "pool_table.parquet"))
 
 
-def test_run_train_writes_artifacts(tmp_path):
-    cfg, run, _, _ = _fake_run(tmp_path)
-    run_train(cfg, run)
-    assert run.stage_done("train")
-    for ds in ("judgebench", "rewardbench"):
-        base = run.path / "probes" / ds
-        for l in range(N_LAYERS):
-            for k in range(3):
-                assert (base / f"layer_{l:02d}_fold{k}.joblib").exists()
-        oof = pd.read_parquet(base / "oof.parquet")
-        assert {"row", "item_id", "layer", "model", "pred"} <= set(oof.columns)
-        n_rows = len(pd.read_parquet(base / "table.parquet"))
-        counts = oof.groupby(["model", "layer"]).size()
-        assert (counts == n_rows).all()
-        assert set(oof[oof.layer == -1].model) == {"b1", "b2", "length"}
-        primary = N_LAYERS // 2
-        assert set(oof[oof.model == "shuffled"].layer) == {primary}
-        avg = oof[oof.model == "avg_probe"]
-        assert (avg.groupby(["layer", "item_id"]).pred.nunique() == 1).all()
-        sweep = pd.read_parquet(base / "sweep.parquet")
-        assert {"layer", "model", "spearman_row", "spearman_item", "r2_row", "r2_item", "sign_acc"} <= set(sweep.columns)
-        assert set(sweep.model) == {"probe", "avg_probe", "b1", "b2", "shuffled", "length"}
-        assert len(sweep[sweep.model == "probe"]) == N_LAYERS
-        top = sweep[(sweep.model == "probe") & (sweep.layer == N_LAYERS - 1)].spearman_row.item()
-        assert top > 0.7
-        tert = pd.read_parquet(base / "tertiles.parquet")
-        assert len(tert) == 3 and "spearman_row" in tert.columns
+def test_test_table_is_kept_judgebench_without_fold(v2_run):
+    cfg, run, data = v2_run()
+    t = probe.test_table(run)
+    assert list(t.columns) == POOL_COLUMNS[:-1]
+    assert set(t.dataset) == {"judgebench"} and len(t) == 2 * 20
 
 
-def test_run_train_primary_layer_from_config(tmp_path):
-    cfg, run, _, _ = _fake_run(tmp_path, primary_layer=0)
-    run_train(cfg, run)
-    oof = pd.read_parquet(run.path / "probes" / "judgebench" / "oof.parquet")
-    assert set(oof[oof.model == "shuffled"].layer) == {0}
+def test_train_refuses_budget_breach(v2_run):
+    cfg, run, _ = v2_run(low_mass=("mt-bench", 3))  # 3 of 40 pairs > 5%
+    with pytest.raises(DropBudgetError, match=r"mt-bench.*label_mass"):
+        run_train(cfg, run)
+    assert not (run.path / "probes" / "sweep.json").exists()
 
 
-def test_run_train_fits_only_configured_layers(tmp_path):
-    cfg, run, _, _ = _fake_run(tmp_path, layers=[1, 2])
-    run_train(cfg, run)
-    sweep = pd.read_parquet(run.path / "probes" / "judgebench" / "sweep.parquet")
-    assert set(sweep[sweep.model == "probe"].layer) == {1, 2}
-    assert not (run.path / "probes" / "judgebench" / "layer_00_fold0.joblib").exists()
+def test_train_refuses_test_set_breach(v2_run):
+    cfg, run, _ = v2_run(low_mass=("judgebench", 2))  # JudgeBench counts toward the budget too
+    with pytest.raises(DropBudgetError, match=r"judgebench"):
+        run_train(cfg, run)
 
 
-def test_run_train_primary_layer_not_in_layers_raises(tmp_path):
-    cfg, run, _, _ = _fake_run(tmp_path, layers=[0, 2])  # primary = 3 // 2 = 1
+def test_primary_layer_not_in_layers_raises(v2_run):
+    cfg, run, _ = v2_run({"probe.layers": [0, 2]})  # primary = 3 // 2 = 1
     with pytest.raises(ValueError, match=r"primary layer 1 is not in probe.layers \[0, 2\]"):
         run_train(cfg, run)
 
 
-def test_present_dataset_with_too_few_groups_raises(tmp_path):
-    cfg, run, _, _ = _fake_run(tmp_path, n_rb=4)  # 2 groups < 3 splits
-    with pytest.raises(ValueError, match=r"rewardbench: only 2 groups"):
-        run_train(cfg, run)
+# ---------------------------------------------------------------- run_train
+
+N_LAYERS = 3
 
 
-# ---------------------------------------------------------------- gate, flags, generalization
-
-def test_gate_pass_and_fail(synthetic):
-    X, y, groups = synthetic(snr=3.0)
-    gen = np.random.default_rng(0)
-    good = gate(y + gen.normal(0, .1, len(y)), y * 0 + gen.normal(0, 1, len(y)), gen.normal(0, 1, len(y)), y, groups, 500, gen)
-    assert good.passed
-    bad = gate(gen.normal(0, 1, len(y)), y, y, y, groups, 500, gen)
-    assert not bad.passed
-
-
-def test_gpt_to_claude_excludes_shared_groups(two_split_table):
-    train_idx, test_idx = gpt_to_claude_split(two_split_table)
-    shared = set(two_split_table[two_split_table.meta_split == "claude"].group_key)
-    assert shared.isdisjoint(set(two_split_table.loc[train_idx, "group_key"]))
-    assert len(train_idx) == 3 * 2 and set(two_split_table.loc[test_idx, "meta_split"]) == {"claude"}
-    assert len(test_idx) == 5 * 2
+@pytest.fixture(scope="module")
+def trained(tmp_path_factory):
+    from positional_probe.config import load_config
+    from positional_probe.runs import RunDir
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path_factory.mktemp("train")),
+                                                 "probe.n_splits": 3})
+    run = RunDir(cfg)
+    write_v2_run(run.path, n_layers=N_LAYERS)
+    run_train(cfg, run)
+    return cfg, run
 
 
 def _strict_json(path):
@@ -252,36 +203,73 @@ def _strict_json(path):
     return json.loads(path.read_text(), parse_constant=bad)
 
 
-def test_gate_and_generalization_artifacts(tmp_path):
-    cfg, run, _, _ = _fake_run(tmp_path, jb_splits=True)
-    run_train(cfg, run)
-    primary = N_LAYERS // 2
+def test_run_train_writes_artifacts(trained):
+    cfg, run = trained
     probes = run.path / "probes"
-    gate_json = _strict_json(probes / "gate.json")
-    assert gate_json["dataset"] == "judgebench" and gate_json["layer"] == primary
-    assert isinstance(gate_json["passed"], bool)
-    for k in ("b1", "b2"):
-        assert set(gate_json[k]) == {"mean", "lo", "hi", "n_valid"}
-        assert set(gate_json["report_only"]["rewardbench"][k]) == {"mean", "lo", "hi", "n_valid"}
-    assert isinstance(gate_json["report_only"]["rewardbench"]["passed"], bool)
-    assert gate_json["passed"] == (gate_json["b1"]["lo"] > 0 and gate_json["b2"]["lo"] > 0)
-    for ds in ("judgebench", "rewardbench"):
-        assert set(_strict_json(probes / ds / "flags.json")) == {"precision", "recall", "auroc"}
-    gen = pd.read_parquet(probes / "generalization.parquet")
-    assert {"train", "test", "model", "spearman", "r2"} <= set(gen.columns)
-    assert set(gen.model) == {"probe", "b1", "b2"}
-    assert set(zip(gen.train, gen.test)) == {("judgebench", "rewardbench"), ("rewardbench", "judgebench"),
-                                             ("judgebench-gpt", "judgebench-claude")}
-    assert _strict_json(probes / "generalization.json")["skipped"] == []
+    assert run.stage_done("train")
+    t = pd.read_parquet(probes / "pool_table.parquet")
+    for pos in ("pre", "readout"):
+        for layer in range(N_LAYERS):
+            oof = pd.read_parquet(probes / f"oof_{pos}_{layer:02d}.parquet")
+            assert list(oof.columns) == ["row", "item_id", "run", "fold", "y", "score"]
+            assert len(oof) == len(t) and oof.score.between(0, 1).all()
+            pd.testing.assert_series_equal(oof.row, t.row)
+            assert (oof.fold == t.fold).all() and (oof.y == t.y).all()
+    for name in ("b1", "b2"):
+        assert len(pd.read_parquet(probes / f"oof_{name}.parquet")) == len(t)
+        assert hasattr(joblib.load(probes / f"final_{name}.joblib"), "predict_proba")
+    # fold models only for the primary cell, plus the final probe
+    assert sorted(p.name for p in probes.glob("fold_*.joblib")) == [f"fold_{k}_pre_01.joblib" for k in range(3)]
+    assert sorted(p.name for p in probes.glob("final_*.joblib")) == ["final_b1.joblib", "final_b2.joblib",
+                                                                     "final_pre_01.joblib"]
 
 
-def test_gate_and_generalization_skip_when_judgebench_absent(tmp_path):
-    cfg, run, _, _ = _fake_run(tmp_path, datasets=["rewardbench"])
-    run_train(cfg, run)
-    gate_json = _strict_json(run.path / "probes" / "gate.json")
-    assert gate_json["passed"] is False and gate_json["skipped"] == "judgebench not in run"
-    assert "rewardbench" in gate_json["report_only"]
-    assert not (run.path / "probes" / "judgebench").exists()
-    gen = pd.read_parquet(run.path / "probes" / "generalization.parquet")
-    assert len(gen) == 0
-    assert len(_strict_json(run.path / "probes" / "generalization.json")["skipped"]) == 3
+def test_sweep_json_contents(trained):
+    cfg, run = trained
+    sweep = _strict_json(run.path / "probes" / "sweep.json")
+    t = pd.read_parquet(run.path / "probes" / "pool_table.parquet")
+    assert sweep["primary"] == {"position": "pre", "layer": 1}
+    assert sweep["positive_rate"] == pytest.approx(t.y.mean())
+    folds_C = sweep["primary_fold_C"]
+    assert len(folds_C) == 3 and set(folds_C) <= set(cfg.probe.C_grid)
+    assert sweep["median_C"] == pytest.approx(float(np.median(folds_C)))
+    final = joblib.load(run.path / "probes" / "final_pre_01.joblib")
+    assert sweep["final_C"] == final.named_steps["logisticregression"].C in cfg.probe.C_grid
+    cells = {(c["position"], c["layer"]): c for c in sweep["cells"]}
+    assert set(cells) == {(p, l) for p in ("pre", "readout") for l in range(N_LAYERS)}
+    for (pos, layer), c in cells.items():
+        assert c["n_rows"] == len(t) and c["n_positive"] == int(t.y.sum())
+        assert c["post_final_norm"] == (layer == N_LAYERS - 1)
+        oof = pd.read_parquet(run.path / "probes" / f"oof_{pos}_{layer:02d}.parquet")
+        assert c["auroc"] == pytest.approx(auroc(oof.score, oof.y))
+        if (pos, layer) == ("pre", 1):
+            assert c["fixed_C"] is False and c["C"] is None
+        else:
+            assert c["fixed_C"] is True and c["C"] == pytest.approx(sweep["median_C"])
+    assert cells[("pre", 2)]["auroc"] > 0.8  # strong planted signal
+    for name in ("b1", "b2"):
+        assert set(sweep[name]) == {"auroc", "pr_auc"}
+
+
+def test_primary_fold_models_carry_their_tuned_C(trained):
+    cfg, run = trained
+    sweep = _strict_json(run.path / "probes" / "sweep.json")
+    fold_C = [joblib.load(run.path / "probes" / f"fold_{k}_pre_01.joblib").named_steps["logisticregression"].C
+              for k in range(3)]
+    assert fold_C == sweep["primary_fold_C"]
+
+
+def test_secondary_cells_use_fixed_median_C(trained):
+    cfg, run = trained
+    sweep = _strict_json(run.path / "probes" / "sweep.json")
+    t = pd.read_parquet(run.path / "probes" / "pool_table.parquet")
+    X = np.load(run.path / "activations" / "readout" / "layer_00.npy")[t.row.to_numpy()].astype(np.float32)
+    y, folds = t.y.to_numpy(), t.fold.to_numpy()
+    expect = np.full(len(t), np.nan)
+    for k in range(3):
+        te = folds == k
+        m = make_pipeline(StandardScaler(), LogisticRegression(C=sweep["median_C"], class_weight="balanced",
+                                                               max_iter=2000)).fit(X[~te], y[~te])
+        expect[te] = m.predict_proba(X[te])[:, 1]
+    oof = pd.read_parquet(run.path / "probes" / "oof_readout_00.parquet")
+    np.testing.assert_allclose(oof.score, expect, rtol=1e-6)

@@ -65,7 +65,6 @@ class ProbeCfg:
     positions: list[str] = field(default_factory=lambda: ["pre", "readout"])
     primary_position: str = "pre"
     n_splits: int = 5
-    ridge_alphas: list[float] = field(default_factory=lambda: [float(a) for a in np.logspace(-2, 6, 9)])  # legacy
     C_grid: list[float] = field(default_factory=lambda: [float(c) for c in np.logspace(-4, 2, 7)])
     n_boot: int = 2000
     pca_k: list[int] = field(default_factory=lambda: [64, 128, 256])

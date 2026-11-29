@@ -150,37 +150,111 @@ def synthetic_results_rb():
 
 # ---------------------------------------------------------------- report fixtures
 
-def _write_extract_artifacts(root, n=24):
-    """items/logits/targets/metadata/extract marker for two datasets (n items each)."""
+POOL_SOURCES = ("rb-chat", "mt-bench")
+
+
+def write_v2_run(root, *, n_pool=80, n_test=20, n_layers=3, d_model=8, low_mass=None, seed=0):
+    """v2 run folder with items, logits, targets, activations (pre, readout) and metadata.
+
+    Pool pairs alternate POOL_SOURCES, two pairs per group_key; test pairs are judgebench, one per group.
+    Each pair has c = ±U(1, 3) (never a near-tie) and p ~ N(0, 3), so d1 = c + p/2, d2 = -c + p/2 and
+    about a quarter of pairs are inconsistent. `low_mass=(dataset, n)` gives the first n pairs of that
+    dataset label_mass 0.5 (dropped, counting toward the drop budget). Logits also hold "sampled" rows
+    for the first three pool items, which must be ignored downstream. Activation rows are the unsteered
+    rows in shuffled order; at (pos, layer) X = noise + (layer + 1) * y_run * e_k, with k = 0 at pre and
+    k = 1 at readout, so every cell carries the per-run label.
+    """
     import json
     import numpy as np
+    from positional_probe.config import QualityCfg
     from positional_probe.targets import compute_targets
 
-    rng_ = np.random.default_rng(0)
-    rows, logit_rows = [], []
-    for ds in ("judgebench", "rewardbench"):
-        for k in range(n):
-            iid = f"{ds}-{k}"
-            rows.append([iid, ds, "gpt" if k % 2 else "claude", f"g{ds}{k // 2}", "Q", "rx", "ry",
-                         "X" if k % 2 else "Y", "gpt" if k % 2 else "claude"])
-            for run in (1, 2):
-                logit_rows.append({"item_id": iid, "run": run, "logit_x": float(rng_.normal()),
-                                   "logit_y": float(rng_.normal()), "label_mass": 0.95 if ds == "judgebench" else 0.7,
-                                   "n_tokens": 50, "drop_reason": None})
-    items = pd.DataFrame(rows, columns=ITEM_COLUMNS)
-    logits = pd.DataFrame(logit_rows)
-    targets = compute_targets(logits, items)
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "stages").mkdir(exist_ok=True)
+    g = np.random.default_rng(seed)
+    item_rows = []
+    for k in range(n_pool):
+        ds = POOL_SOURCES[k % len(POOL_SOURCES)]
+        item_rows.append({"item_id": f"pool-{k}", "dataset": ds, "role": "pool", "source": ds,
+                          "group_key": f"pg{k // 2}"})
+    for k in range(n_test):
+        item_rows.append({"item_id": f"jb-{k}", "dataset": "judgebench", "role": "test", "source": "gpt",
+                          "group_key": f"jg{k}"})
+    items = pd.DataFrame(item_rows)
+    n = len(items)
+    items["question"] = "Q"
+    items["response_x"] = ["x" * int(v) for v in g.integers(5, 60, n)]
+    items["response_y"] = ["y" * int(v) for v in g.integers(5, 60, n)]
+    items["gold"] = np.where(g.random(n) < 0.5, "X", "Y")
+    items["meta_split"] = items.source
+    items = items[ITEM_COLUMNS].assign(label_x="Fox", label_y="Owl", token_x=1, token_y=2)
+
+    c = np.where(g.random(n) < 0.5, -1.0, 1.0) * g.uniform(1, 3, n)
+    p = g.normal(0, 3, n)
+    d1, d2 = c + p / 2, -c + p / 2
+    mass = np.full(n, 0.95)
+    if low_mass is not None:
+        ds, m = low_mass
+        mass[np.flatnonzero(items.dataset.to_numpy() == ds)[:m]] = 0.5
+    rows = []
+    for i, it in enumerate(items.itertuples()):
+        for run, lx, ly in ((1, d1[i], 0.0), (2, 0.0, d2[i])):  # run 1: d = x - y; run 2: d = y - x
+            rows.append({"item_id": it.item_id, "run": run, "setting": "unsteered", "logit_x": lx, "logit_y": ly,
+                         "label_mass": mass[i], "n_prompt_tokens": 100 + len(it.response_x) + len(it.response_y),
+                         "reasoning_tokens": int(g.integers(50, 400)), "hit_limit": bool(g.random() < 0.1),
+                         "stop_reason": "eos", "written_verdict": "Fox", "written_agrees": True,
+                         "drop_reason": None})
+    for it in items.iloc[:3].itertuples():
+        for run in (1, 2):
+            rows.append({**rows[0], "item_id": it.item_id, "run": run, "setting": "sampled",
+                         "logit_x": float(g.normal()), "logit_y": float(g.normal())})
+    logits = pd.DataFrame(rows)
+    logits["drop_reason"] = logits.drop_reason.astype(object)
+    logits["reasoning_tokens"] = logits.reasoning_tokens.astype("Int64")
+    for col in ("hit_limit", "written_agrees"):
+        logits[col] = logits[col].astype("boolean")
+    targets = compute_targets(logits, items, QualityCfg())
+
+    uns = logits[logits.setting == "unsteered"]
+    index = uns.iloc[g.permutation(len(uns))][["item_id", "run"]].reset_index(drop=True)
+    index.insert(0, "row", np.arange(len(index)))
+    t = targets.set_index("item_id")
+    y_run = np.where(index.run == 1, t.y1.reindex(index.item_id), t.y2.reindex(index.item_id)).astype(float)
+    root = Path(root)
+    for k, pos in enumerate(("pre", "readout")):
+        (root / "activations" / pos).mkdir(parents=True, exist_ok=True)
+        for layer in range(n_layers):
+            a = g.normal(size=(len(index), d_model)) + (layer + 1) * y_run[:, None] * np.eye(d_model)[k]
+            np.save(root / "activations" / pos / f"layer_{layer:02d}.npy", a.astype(np.float16))
+    index.to_parquet(root / "activations" / "index.parquet")
     items.to_parquet(root / "items.parquet")
     logits.to_parquet(root / "logits.parquet")
     targets.to_parquet(root / "targets.parquet")
     (root / "metadata.json").write_text(json.dumps({
-        "model": "tiny", "quant": None, "dtype": "float32", "gpu": None, "package_version": "0.0",
-        "git_commit": "abc", "config_hash": "h", "n_layers": 4, "d_model": 16}))
+        "model": "tiny", "quant": "none", "dtype": "float32", "gpu": None, "package_version": "0.0",
+        "git_commit": "abc", "config_hash": "h", "n_layers": n_layers, "d_model": d_model}))
+    return {"items": items, "logits": logits, "targets": targets, "index": index}
+
+
+@pytest.fixture
+def v2_run(tmp_path):
+    """Factory: (cfg, run, data) for a synthetic v2 run folder under tmp_path (see write_v2_run)."""
+    from positional_probe.config import load_config
+    from positional_probe.runs import RunDir
+
+    def make(overrides=None, **kw):
+        cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), "probe.n_splits": 3,
+                                                     **(overrides or {})})
+        run = RunDir(cfg)
+        return cfg, run, write_v2_run(run.path, **kw)
+    return make
+
+
+def _write_extract_artifacts(root, n=24):
+    """v2 extract-stage artifacts (see write_v2_run) plus config and the extract marker."""
+    data = write_v2_run(root, n_pool=n, n_test=n)
+    (root / "stages").mkdir(exist_ok=True)
     (root / "config.yaml").write_text("name: synthetic\n")
     (root / "stages" / "extract.done").write_text("h")
-    return items, targets
+    return data["items"], data["targets"]
 
 
 @pytest.fixture

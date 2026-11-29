@@ -1,3 +1,5 @@
+import numpy as np
+
 from positional_probe.config import FOLDS, LABELS, config_hash, load_config, rng
 
 
@@ -15,7 +17,8 @@ def test_hard_defaults_without_yaml_overrides(tmp_path):
     cfg = load_config(p)
     assert cfg.probe.n_splits == 5
     assert cfg.steer.selection_folds == [0, 1] and cfg.probe.n_boot == 2000
-    assert len(cfg.probe.ridge_alphas) == 9 and cfg.prompt.label_candidates == []
+    assert cfg.probe.C_grid == [float(c) for c in np.logspace(-4, 2, 7)] and cfg.prompt.label_candidates == []
+    assert not hasattr(cfg.probe, "ridge_alphas")
 
 
 def test_config_hash_changes_with_content():

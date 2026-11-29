@@ -1,10 +1,8 @@
-"""Probe, flag and Shi et al. (arXiv 2406.07791) position-bias metrics (spec 7.4, 8.4)."""
-import warnings
+"""Probe classification and Shi et al. (arXiv 2406.07791) position-bias metrics (spec 7.2, 8.4)."""
 from typing import Callable, NamedTuple
 
 import numpy as np
-from scipy.stats import ConstantInputWarning, spearmanr
-from sklearn.metrics import precision_score, r2_score, recall_score, roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score
 
 
 class BootResult(NamedTuple):
@@ -14,29 +12,21 @@ class BootResult(NamedTuple):
     n_valid: int
 
 
-def spearman(pred, y) -> float:
-    """Spearman correlation; NaN when either input is constant."""
-    pred, y = np.asarray(pred, float), np.asarray(y, float)
-    if len(pred) < 2 or np.ptp(pred) == 0 or np.ptp(y) == 0:
-        return float("nan")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", ConstantInputWarning)
-        return float(spearmanr(pred, y).statistic)
+def _two_class(y) -> np.ndarray | None:
+    y = np.asarray(y).astype(bool)
+    return y if len(np.unique(y)) == 2 else None
 
 
-def r2(pred, y) -> float:
-    return float(r2_score(y, pred))
+def auroc(score, y) -> float:
+    """ROC AUC of score for the positive class; NaN when y has one class (Review Focus 4)."""
+    yb = _two_class(y)
+    return float("nan") if yb is None else float(roc_auc_score(yb, np.asarray(score, float)))
 
 
-def sign_accuracy(pred, y) -> float:
-    return float(np.mean(np.sign(pred) == np.sign(y)))
-
-
-def per_item(pred: np.ndarray, item_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Mean prediction per item, plus the unique item ids in sorted order."""
-    ids, inv = np.unique(item_ids, return_inverse=True)
-    sums = np.bincount(inv, weights=np.asarray(pred, float))
-    return sums / np.bincount(inv), ids
+def pr_auc(score, y) -> float:
+    """Average precision of score for the positive class; NaN when y has one class."""
+    yb = _two_class(y)
+    return float("nan") if yb is None else float(average_precision_score(yb, np.asarray(score, float)))
 
 
 def group_bootstrap_diff(metric: Callable, pred_a, pred_b, y, groups, n_boot: int, gen) -> BootResult:
@@ -55,19 +45,6 @@ def group_bootstrap_diff(metric: Callable, pred_a, pred_b, y, groups, n_boot: in
         return BootResult(float("nan"), float("nan"), float("nan"), 0)
     lo, hi = np.percentile(diffs, [2.5, 97.5])
     return BootResult(float(np.mean(diffs)), float(lo), float(hi), len(diffs))
-
-
-def flag_metrics(p_hat, d, consistent) -> dict:
-    """Rule flag (|p_hat/2| > |d - p_hat/2|) and score flag (AUROC of |p_hat|) for ~consistent."""
-    p_hat, d = np.asarray(p_hat, float), np.asarray(d, float)
-    positive = ~np.asarray(consistent, bool)
-    flag = np.abs(p_hat / 2) > np.abs(d - p_hat / 2)
-    auroc = float(roc_auc_score(positive, np.abs(p_hat))) if len(np.unique(positive)) == 2 else float("nan")
-    return {
-        "precision": float(precision_score(positive, flag, zero_division=0)),
-        "recall": float(recall_score(positive, flag, zero_division=0)),
-        "auroc": auroc,
-    }
 
 
 def position_consistency(d1, d2) -> float:
