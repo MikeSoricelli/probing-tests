@@ -9,11 +9,11 @@ from pathlib import Path
 from .config import Config, LayerSelectionError, check_layers, load_config
 from .evaluate import run_evaluate
 from .extract import run_extract
-from .generate import merge_generate, run_generate
+from .generate import merge_generate, prepare_generate, run_generate
 from .probe import run_train
 from .report import build_report
 from .runs import PrecisionMismatchError, RunDir, StaleRunError
-from .shard import launch_workers
+from .shard import ShardError, clear_chunks, launch_workers
 from .sweep import run_steer
 
 # The single stage registry; the notebook runs stages through it too.
@@ -30,6 +30,8 @@ STAGES: dict[str, Callable[[Config, RunDir], None]] = {
 SHARDABLE: dict[str, tuple[Callable, Callable]] = {
     "generate": (run_generate, merge_generate),
 }
+# Optional launcher-side step run once before workers start (e.g. writing shared inputs).
+PREPARE: dict[str, Callable[[Config, RunDir], None]] = {"generate": prepare_generate}
 
 
 class StageOrderError(RuntimeError):
@@ -54,7 +56,7 @@ def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False, gpus: in
             f"(hash {run.hash}) in {run.path}. Run '{missing}' first, or use the 'run' command.")
     print(f"{name}: running")
     if gpus > 1:
-        run_sharded(name, cfg, run, gpus, config_path, overrides or {})
+        run_sharded(name, cfg, run, gpus, config_path, overrides or {}, force=force)
     else:
         STAGES[name](cfg, run)
     run.clear_done(order[order.index(name) + 1:])  # later stages were built on the old outputs
@@ -62,12 +64,16 @@ def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False, gpus: in
 
 
 def run_sharded(name: str, cfg: Config, run: RunDir, gpus: int, config_path: Path | None,
-                overrides: dict) -> None:
+                overrides: dict, force: bool = False) -> None:
     """Workers (one per GPU) write chunks; then the stage's merge writes outputs and marks it done."""
     if name not in SHARDABLE:
         raise ValueError(f"stage '{name}' does not support --gpus > 1")
     if config_path is None:
         raise ValueError("sharded runs need the config path so workers can load the resolved config")
+    if force:
+        clear_chunks(run, name)
+    if name in PREPARE:
+        PREPARE[name](cfg, run)
     launch_workers(name, config_path, gpus, overrides)
     SHARDABLE[name][1](cfg, run, gpus)
 
@@ -127,6 +133,9 @@ def main(argv: list[str] | None = None) -> int:
         SHARDABLE[args.stage][0](cfg, RunDir(cfg), shard=args.shard)
         return 0
 
+    if args.gpus > 1 and args.command not in SHARDABLE:
+        print(f"error: stage '{args.command}' does not support --gpus > 1", file=sys.stderr)
+        return 1
     overrides = _overrides(args)
     cfg = load_config(args.config, overrides)
     if cfg.probe.layers is not None:
@@ -153,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
               f"in {run.path}; re-run extract with --force (it recomputes everything downstream), or use "
               "the recorded model/quant/dtype.", file=sys.stderr)
         return 1
-    except (StageOrderError, LayerSelectionError) as e:
+    except (StageOrderError, LayerSelectionError, ShardError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     if args.command == "run":

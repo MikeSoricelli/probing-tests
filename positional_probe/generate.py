@@ -27,18 +27,32 @@ def encode(tokenizer, text, **kw):
     return tokenizer(text, add_special_tokens=not has_bos, **kw)
 
 
-def prompt_table(cfg: Config, run: RunDir, tokenizer, max_len: int | None = None) -> pd.DataFrame:
-    """Items with labels (written to items.parquet) rendered for both runs.
+def build_items(cfg: Config, tokenizer) -> pd.DataFrame:
+    """Items with assigned labels (deterministic for a config and tokenizer)."""
+    prefix = generation_prefix(tokenizer, cfg.model.chat_template_fallback) + "Some reasoning." + STUB
+    pool = build_label_pool(tokenizer, label_candidates(cfg), prefix)
+    return assign_labels(load_items(cfg), pool, rng(cfg, LABELS))
+
+
+def prepare_generate(cfg: Config, run: RunDir) -> None:
+    """Launcher side of a sharded run: write items.parquet once, before any worker starts."""
+    from transformers import AutoTokenizer
+    _write_parquet_atomic(build_items(cfg, AutoTokenizer.from_pretrained(cfg.model.name)),
+                          run.file("items.parquet"))
+
+
+def prompt_table(cfg: Config, run: RunDir, tokenizer, max_len: int | None = None,
+                 items: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Items with labels (written to items.parquet unless `items` is passed) rendered for both runs.
 
     Columns: item_id, run, prompt, n_prompt_tokens, too_long. `max_len` defaults to
     cfg.model.max_prompt_tokens; callers that know the model may lower it.
     """
     max_len = cfg.model.max_prompt_tokens if max_len is None else min(max_len, cfg.model.max_prompt_tokens)
     fallback = cfg.model.chat_template_fallback
-    prefix = generation_prefix(tokenizer, fallback) + "Some reasoning." + STUB
-    pool = build_label_pool(tokenizer, label_candidates(cfg), prefix)
-    items = assign_labels(load_items(cfg), pool, rng(cfg, LABELS))
-    _write_parquet_atomic(items, run.file("items.parquet"))  # identical across shards; atomic replace
+    if items is None:
+        items = build_items(cfg, tokenizer)
+        _write_parquet_atomic(items, run.file("items.parquet"))
     rows = []
     for _, item in items.iterrows():
         for r in (1, 2):
@@ -111,8 +125,12 @@ def run_generate(cfg: Config, run: RunDir, shard: tuple[int, int] | None = None)
     if shard is None:
         run.write_metadata(meta.as_dict())
     max_len = getattr(model.config, "max_position_embeddings", None)
-    table = prompt_table(cfg, run, tokenizer, max_len=max_len)
-    items = pd.read_parquet(run.file("items.parquet"))
+    if shard is None:
+        table = prompt_table(cfg, run, tokenizer, max_len=max_len)
+        items = pd.read_parquet(run.file("items.parquet"))
+    else:  # the launcher wrote items.parquet; workers only recompute it in memory
+        items = build_items(cfg, tokenizer)
+        table = prompt_table(cfg, run, tokenizer, max_len=max_len, items=items)
     labels = {r.item_id: (r.label_x, r.label_y) for r in items.itertuples()}
     keep = table[~table.too_long].reset_index(drop=True)
     g = cfg.generate

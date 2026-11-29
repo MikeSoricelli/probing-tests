@@ -19,7 +19,8 @@ def run(tmp_path):
 
 def _chunks(run, ks, n=4, **meta):
     for k in ks:
-        write_chunk(run, "generate", k, n, pd.DataFrame({"item_id": [f"i{k}"], "run": [1]}), {**META, **meta})
+        write_chunk(run, "generate", k, n, pd.DataFrame({"item_id": [f"i{k}"], "run": [1]}),
+                    {**META, "config_hash": run.hash, **meta})
 
 
 def test_shards_partition():
@@ -128,3 +129,109 @@ def test_sharded_merge_equals_unsharded(tmp_path):
     mer = pd.read_parquet(run_s.file("generations.parquet"))
     assert set(map(tuple, mer[key].values)) == set(map(tuple, uns[key].values))
     assert len(mer) == len(uns)
+
+
+def _fake_launch(run, ks, n, **meta):
+    def fake(stage, config_path, n_, overrides):
+        _chunks(run, ks, n=n, config_hash=run.hash, **meta)
+    return fake
+
+
+def test_concurrent_temp_names_do_not_collide(tmp_path, monkeypatch):
+    import positional_probe.shard as shard
+
+    seen = []
+    real = pd.DataFrame.to_parquet
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", lambda self, p, *a, **k: (seen.append(str(p)), real(self, p))[1])
+    shard._write_parquet_atomic(pd.DataFrame({"a": [1]}), tmp_path / "items.parquet")
+    assert str(os_getpid()) in seen[0]
+
+
+def os_getpid():
+    import os
+    return os.getpid()
+
+
+def test_stale_hash_chunk_is_relaunched_and_refused(run, monkeypatch, tmp_path):
+    import positional_probe.shard as shard
+
+    _chunks(run, [0, 1], n=2, config_hash="old")  # written under another config
+    with pytest.raises(ShardError, match="different config"):
+        merge_chunks(run, "generate", 2)
+    calls = []
+
+    class FakePopen:
+        def __init__(self, cmd, env=None):
+            calls.append(cmd[-1])
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(shard.subprocess, "Popen", FakePopen)
+    launch_workers("generate", "configs/tiny_test.yaml", 2, {"output_dir": str(tmp_path)})
+    assert calls == ["0/2", "1/2"]
+
+
+def test_run_sharded_merges_then_marks_done(run, monkeypatch):
+    import positional_probe.cli as cli
+    order = []
+    fake = _fake_launch(run, [0, 1], 2)
+    monkeypatch.setattr(cli, "launch_workers", lambda *a: (order.append("launch"), fake(*a))[1])
+    monkeypatch.setitem(cli.PREPARE, "generate", lambda cfg, r: order.append("prepare"))
+    monkeypatch.setitem(cli.SHARDABLE, "generate", (None, lambda cfg, r, n: (
+        order.append("merge"), merge_chunks(r, "generate", n), r.mark_done("generate"))))
+    cli.run_sharded("generate", run.cfg, run, 2, "configs/tiny_test.yaml", {})
+    assert order == ["prepare", "launch", "merge"] and run.stage_done("generate")
+
+
+def test_run_sharded_failed_launch_leaves_stage_not_done(run, monkeypatch):
+    import positional_probe.cli as cli
+
+    def boom(*a):
+        raise ShardError("worker(s) [1] failed")
+
+    monkeypatch.setattr(cli, "launch_workers", boom)
+    monkeypatch.setitem(cli.PREPARE, "generate", lambda cfg, r: None)
+    with pytest.raises(ShardError):
+        cli.run_sharded("generate", run.cfg, run, 2, "configs/tiny_test.yaml", {})
+    assert not run.stage_done("generate")
+    assert not (run.path / "generations.parquet").exists()
+
+
+def test_force_clears_chunks(run, monkeypatch):
+    import positional_probe.cli as cli
+
+    _chunks(run, [0, 1], n=2, config_hash=run.hash)
+    monkeypatch.setitem(cli.PREPARE, "generate", lambda cfg, r: None)
+    monkeypatch.setattr(cli, "launch_workers", lambda *a: None)
+    monkeypatch.setitem(cli.SHARDABLE, "generate", (None, lambda cfg, r, n: None))
+    cli.run_sharded("generate", run.cfg, run, 2, "configs/tiny_test.yaml", {}, force=True)
+    assert not list((run.path / "shards" / "generate").glob("*.parquet"))
+
+
+def test_shard_arg_and_non_shardable_gpus(capsys):
+    import argparse
+
+    from positional_probe.cli import _shard_arg, main
+
+    assert _shard_arg("1/4") == (1, 4)
+    for bad in ("4/4", "x", "1"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _shard_arg(bad)
+    assert main(["extract", "configs/tiny_test.yaml", "--gpus", "2"]) == 1
+    assert "--gpus" in capsys.readouterr().err
+
+
+@pytest.mark.network
+def test_worker_cli_writes_chunk_without_marking_done(tmp_path):
+    from positional_probe.cli import main
+    from positional_probe.shard import _chunk_done, write_resolved_config
+
+    cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path)})
+    run = RunDir(cfg)
+    resolved = write_resolved_config(cfg, run, "generate")
+    assert main(["_worker", "generate", str(resolved), "--shard", "0/2"]) == 0
+    p = chunk_path(run, "generate", 0, 2)
+    assert p.exists() and p.with_suffix(".json").exists() and _chunk_done(run, "generate", 0, 2)
+    assert not run.stage_done("generate")
+    assert not (run.path / "items.parquet").exists()  # workers leave items.parquet to the launcher

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -22,7 +23,7 @@ class ShardError(RuntimeError):
 
 def _write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
     """Write via a temp file and rename, so an interrupted write never leaves a chunk that resume trusts."""
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # unique per process: writers never collide
     try:
         df.to_parquet(tmp)
         os.replace(tmp, path)
@@ -49,7 +50,9 @@ def _sidecar(path: Path) -> Path:
 
 def _chunk_done(run: RunDir, stage: str, k: int, n: int) -> bool:
     p = chunk_path(run, stage, k, n)
-    return p.exists() and _sidecar(p).exists()  # the sidecar is written last
+    if not (p.exists() and _sidecar(p).exists()):  # the sidecar is written last
+        return False
+    return read_chunk_meta(run, stage, k, n).get("config_hash") == run.hash  # stale chunks are redone
 
 
 def write_chunk(run: RunDir, stage: str, k: int, n: int, df: pd.DataFrame, meta: dict) -> None:
@@ -57,7 +60,7 @@ def write_chunk(run: RunDir, stage: str, k: int, n: int, df: pd.DataFrame, meta:
     p.parent.mkdir(parents=True, exist_ok=True)
     _write_parquet_atomic(df, p)
     side = _sidecar(p)
-    tmp = side.with_name(side.name + ".tmp")
+    tmp = side.with_name(f"{side.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps({key: meta.get(key) for key in META_KEYS}, indent=2))
     os.replace(tmp, side)
 
@@ -68,11 +71,16 @@ def read_chunk_meta(run: RunDir, stage: str, k: int, n: int) -> dict:
 
 def merge_chunks(run: RunDir, stage: str, n: int) -> pd.DataFrame:
     """Concatenate all n chunks; refuse if one is missing or settings (all but gpu) differ."""
-    missing = [k for k in range(n) if not _chunk_done(run, stage, k, n)]
+    missing = [k for k in range(n) if not _sidecar(chunk_path(run, stage, k, n)).exists()
+               or not chunk_path(run, stage, k, n).exists()]
     if missing:
         raise ShardError(f"{stage}: missing shard(s) {missing} of {n} in {run.path / 'shards' / stage}; "
                          "re-run to compute only the missing shards")
     metas = [read_chunk_meta(run, stage, k, n) for k in range(n)]
+    stale = [k for k, m in enumerate(metas) if m.get("config_hash") != run.hash]
+    if stale:
+        raise ShardError(f"{stage}: shard(s) {stale} of {n} were written under a different config "
+                         f"(run hash {run.hash}); re-run with --force to recompute them")
     differ = [key for key in META_KEYS if key != "gpu" and len({json.dumps(m.get(key)) for m in metas}) > 1]
     if differ:
         raise ShardError(f"{stage}: shards disagree on {differ}: "
@@ -95,6 +103,11 @@ def write_resolved_config(cfg: Config, run: RunDir, stage: str) -> Path:
     path = run.file(f"shards/{stage}/config.yaml")
     path.write_text(yaml.safe_dump(_yaml_dict(cfg), sort_keys=False))
     return path
+
+
+def clear_chunks(run: RunDir, stage: str) -> None:
+    """Delete a stage's chunks (used by --force so old shards are not trusted)."""
+    shutil.rmtree(run.path / "shards" / stage, ignore_errors=True)
 
 
 def launch_workers(stage: str, config_path: Path, n: int, overrides: dict) -> None:
