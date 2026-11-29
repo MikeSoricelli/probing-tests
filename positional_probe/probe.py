@@ -6,6 +6,7 @@ reference verdict (the run was position-driven). Folds are fixed once per pair o
 from __future__ import annotations
 
 import json
+from typing import NamedTuple
 
 import joblib
 import numpy as np
@@ -16,8 +17,8 @@ from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .config import FOLDS, Config, rng
-from .metrics import auroc, pr_auc
+from .config import BOOTSTRAP, FOLDS, Config, rng
+from .metrics import BootResult, auroc, group_bootstrap_diff, pr_auc
 from .runs import RunDir
 from .targets import DropBudgetError, add_run_d, budget_breaches
 
@@ -239,14 +240,18 @@ def run_train(cfg: Config, run: RunDir) -> None:
     median_C = float(np.median(fold_C))
     scores = {(primary_pos, primary): score}
 
-    # Secondary cells: one fixed C (the median of the primary's fold choices) keeps the sweep affordable.
-    def fixed(X, y_, g):
-        return _pipeline(median_C).fit(X, y_)
+    # Secondary cells: in outer fold k, the C the primary cell chose on fold k's training rows (no leakage).
+    def oof_primary_C(X_):
+        score_ = np.full(len(y), np.nan)
+        for k, C in zip(np.unique(folds), fold_C):
+            te = folds == k
+            score_[te] = _pipeline(C).fit(X_[~te], y[~te]).predict_proba(X_[te])[:, 1]
+        return score_
 
     for pos in positions:
         for layer in layers:
             if (pos, layer) != (primary_pos, primary):
-                scores[(pos, layer)] = oof_scores(fixed, _load_layer(run, pos, layer, rows), y, groups, folds)[0]
+                scores[(pos, layer)] = oof_primary_C(_load_layer(run, pos, layer, rows))
 
     cells = []
     for (pos, layer), s in sorted(scores.items()):
@@ -255,6 +260,7 @@ def run_train(cfg: Config, run: RunDir) -> None:
         cells.append({"position": pos, "layer": layer, "auroc": auroc(s, y), "pr_auc": pr_auc(s, y),
                       "n_rows": int(len(y)), "n_positive": int(y.sum()),
                       "C": None if is_primary else median_C, "fixed_C": not is_primary,
+                      "C_source": None if is_primary else "primary_fold",
                       "post_final_norm": layer == n_layers - 1})
 
     baselines = {}
@@ -270,4 +276,99 @@ def run_train(cfg: Config, run: RunDir) -> None:
              "median_C": median_C, "final_C": fitted_C(final), "positive_rate": float(y.mean()),
              "n_layers": n_layers, "cells": cells, **baselines}
     run.file("probes/sweep.json").write_text(json.dumps(_json_safe(sweep), indent=2))
+    run_gate_and_generalization(cfg, run)
     run.mark_done("train")
+
+
+# ---------------------------------------------------------------- gate and generalization
+
+class GateResult(NamedTuple):
+    passed: bool
+    vs_b1: BootResult
+    vs_b2: BootResult
+
+
+def gate(score_probe, score_b1, score_b2, y, groups, n_boot: int, gen) -> GateResult:
+    """Probe AUROC minus each baseline's, group bootstrap; passes iff both lower bounds are above 0."""
+    vs_b1 = group_bootstrap_diff(auroc, score_probe, score_b1, y, groups, n_boot, gen)
+    vs_b2 = group_bootstrap_diff(auroc, score_probe, score_b2, y, groups, n_boot, gen)
+    return GateResult(bool(vs_b1.lo > 0 and vs_b2.lo > 0), vs_b1, vs_b2)
+
+
+def _metrics(score, y) -> dict:
+    return {"auroc": auroc(score, y), "pr_auc": pr_auc(score, y)}
+
+
+def _boot_dict(b: BootResult) -> dict:
+    return b._asdict()
+
+
+def leave_one_source_out(dataset, y, groups, feats: dict, C_grid) -> dict:
+    """Per held-out `dataset`: train each feature set on the rest (nested fit_logistic), score the held-out rows.
+
+    Metrics are NaN when the held-out source has no positives or the training rest has one class.
+    """
+    dataset, y, groups = np.asarray(dataset), np.asarray(y).astype(int), np.asarray(groups)
+    out = {}
+    for ds in sorted(set(dataset)):
+        te = dataset == ds
+        res = {"n_rows": int(te.sum()), "n_positive": int(y[te].sum())}
+        for name, X in feats.items():
+            if len(np.unique(y[~te])) < 2:
+                res[name] = {"auroc": float("nan"), "pr_auc": float("nan")}
+                continue
+            model = fit_logistic(X[~te], y[~te], groups[~te], C_grid)
+            res[name] = _metrics(model.predict_proba(X[te])[:, 1], y[te])
+        out[ds] = res
+    return out
+
+
+def _baseline_features(t: pd.DataFrame) -> dict:
+    return {"b1": b1_features(t.d),
+            "b2": b2_features(t.d, t.label_mass, t.reasoning_tokens, t.hit_limit, t.n_prompt_tokens, t.len_diff)}
+
+
+def run_gate_and_generalization(cfg: Config, run: RunDir) -> None:
+    """Write probes/gate.json (JudgeBench, final probes) and probes/generalization.json (leave-one-source-out)."""
+    primary_pos, primary = cfg.probe.primary_position, primary_layer(cfg, run)
+    cell = _cell(primary_pos, primary)
+    jb = test_table(run)
+    if jb.y.isna().any():
+        raise ValueError("the gate can't run on a yield run: test labels are masked")
+    jb_y = jb.y.to_numpy().astype(int)
+    jb_groups = jb.group_key.to_numpy()
+    items = pd.read_parquet(run.file("items.parquet"))[["item_id", "meta_split"]]
+    jb_split = jb.item_id.map(items.set_index("item_id").meta_split).to_numpy()
+
+    X = _load_layer(run, primary_pos, primary, jb.row.to_numpy())
+    feats = {"probe": X, **_baseline_features(jb)}
+    final = {"probe": joblib.load(run.file(f"probes/final_{cell}.joblib")),
+             "b1": joblib.load(run.file("probes/final_b1.joblib")),
+             "b2": joblib.load(run.file("probes/final_b2.joblib"))}
+    sc = {k: final[k].predict_proba(feats[k])[:, 1] for k in final}
+    res = gate(sc["probe"], sc["b1"], sc["b2"], jb_y, jb_groups, cfg.probe.n_boot, rng(cfg, BOOTSTRAP))
+
+    per_split = {}
+    for sp in sorted(set(jb_split)):
+        m = jb_split == sp
+        per_split[sp] = {"n_rows": int(m.sum()), "n_positive": int(jb_y[m].sum()),
+                         **{k: _metrics(sc[k][m], jb_y[m]) for k in sc}}
+
+    pool = pd.read_parquet(run.file("probes/pool_table.parquet"))
+    pool_y, pool_groups = pool.y.to_numpy().astype(int), pool.group_key.to_numpy()
+    oof = {k: pd.read_parquet(run.file(f"probes/oof_{n}.parquet")).score.to_numpy()
+           for k, n in (("probe", cell), ("b1", "b1"), ("b2", "b2"))}
+    pres = gate(oof["probe"], oof["b1"], oof["b2"], pool_y, pool_groups, cfg.probe.n_boot, rng(cfg, BOOTSTRAP))
+
+    gate_json = {"passed": res.passed, "vs_b1": _boot_dict(res.vs_b1), "vs_b2": _boot_dict(res.vs_b2),
+                 "n_rows": int(len(jb)), "n_positive": int(jb_y.sum()), "positive_rate": float(jb_y.mean()),
+                 "judgebench": {k: _metrics(sc[k], jb_y) for k in sc}, "per_meta_split": per_split,
+                 "pool_oof": {"report_only": True, "passed": pres.passed, "vs_b1": _boot_dict(pres.vs_b1),
+                              "vs_b2": _boot_dict(pres.vs_b2),
+                              **{k: _metrics(oof[k], pool_y) for k in oof}}}
+    run.file("probes/gate.json").write_text(json.dumps(_json_safe(gate_json), indent=2))
+
+    pool_X = _load_layer(run, primary_pos, primary, pool.row.to_numpy())
+    gen = leave_one_source_out(pool.dataset.to_numpy(), pool_y, pool_groups,
+                               {"probe": pool_X, **_baseline_features(pool)}, cfg.probe.C_grid)
+    run.file("probes/generalization.json").write_text(json.dumps(_json_safe(gen), indent=2))

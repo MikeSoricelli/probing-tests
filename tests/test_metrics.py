@@ -1,6 +1,7 @@
 import warnings
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from positional_probe.metrics import (BootResult, auroc, gold_accuracy, group_bootstrap_diff, position_consistency,
@@ -64,3 +65,10 @@ def test_bootstrap_generic_metric_and_bootresult_positional():
 
 def test_gold_accuracy():
     assert gold_accuracy(np.array([2., 0.]), np.array([1., 1.]), np.array(["X", "X"])) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("bad", [np.nan, None, pd.NA])
+@pytest.mark.parametrize("fn", [auroc, pr_auc])
+def test_missing_label_raises(fn, bad):
+    with pytest.raises(ValueError, match="missing"):
+        fn(np.array([0.1, 0.2, 0.3]), pd.array([True, False, bad], dtype=object))

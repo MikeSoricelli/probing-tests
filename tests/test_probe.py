@@ -259,7 +259,7 @@ def test_primary_fold_models_carry_their_tuned_C(trained):
     assert fold_C == sweep["primary_fold_C"]
 
 
-def test_secondary_cells_use_fixed_median_C(trained):
+def test_secondary_cells_use_primary_fold_C(trained):
     cfg, run = trained
     sweep = _strict_json(run.path / "probes" / "sweep.json")
     t = pd.read_parquet(run.path / "probes" / "pool_table.parquet")
@@ -268,8 +268,104 @@ def test_secondary_cells_use_fixed_median_C(trained):
     expect = np.full(len(t), np.nan)
     for k in range(3):
         te = folds == k
-        m = make_pipeline(StandardScaler(), LogisticRegression(C=sweep["median_C"], class_weight="balanced",
+        m = make_pipeline(StandardScaler(), LogisticRegression(C=sweep["primary_fold_C"][k], class_weight="balanced",
                                                                max_iter=2000)).fit(X[~te], y[~te])
         expect[te] = m.predict_proba(X[te])[:, 1]
     oof = pd.read_parquet(run.path / "probes" / "oof_readout_00.parquet")
     np.testing.assert_allclose(oof.score, expect, rtol=1e-6)
+    cells = {(c["position"], c["layer"]): c for c in sweep["cells"]}
+    assert cells[("readout", 0)]["C_source"] == "primary_fold" and cells[("pre", 1)]["C_source"] is None
+
+
+# ---------------------------------------------------------------- gate and generalization
+
+def _scores(n=400, seed=0):
+    g = np.random.default_rng(seed)
+    groups = np.repeat(np.arange(n // 2), 2)
+    y = (g.random(n) < 0.3).astype(int)
+    return g, groups, y
+
+
+def test_gate_passes_only_when_both_lower_bounds_positive():
+    g, groups, y = _scores()
+    noise = lambda: g.normal(size=len(y))
+    probe_s = 3.0 * y + noise()
+    weak, strong = 0.5 * y + noise(), 3.0 * y + noise()
+    res = probe.gate(probe_s, weak, strong, y, groups, 200, np.random.default_rng(0))
+    assert res.vs_b1.lo > 0 and res.vs_b2.lo <= 0 and res.passed is False  # beats B1 but not B2
+    res = probe.gate(probe_s, weak, 0.5 * y + noise(), y, groups, 200, np.random.default_rng(0))
+    assert res.vs_b1.lo > 0 and res.vs_b2.lo > 0 and res.passed is True
+    assert res.vs_b1.n_valid == 200
+
+
+def test_loso_zero_positive_source_nan():
+    g = np.random.default_rng(0)
+    n = 120
+    y = (g.random(n) < 0.3).astype(int)
+    dataset = np.where(np.arange(n) % 3 == 0, "rb-chat", "mt-bench")
+    y[dataset == "rb-chat"] = 0
+    groups = np.arange(n) // 2
+    X = g.normal(size=(n, 4)) + 2 * y[:, None]
+    out = probe.leave_one_source_out(dataset, y, groups, {"probe": X, "b1": X[:, :2], "b2": X}, [1.0])
+    assert out["rb-chat"]["n_positive"] == 0 and out["rb-chat"]["n_rows"] == 40
+    for name in ("probe", "b1", "b2"):
+        assert np.isnan(out["rb-chat"][name]["auroc"]) and np.isnan(out["rb-chat"][name]["pr_auc"])
+    assert out["mt-bench"]["probe"]["auroc"] > 0.5 or np.isnan(out["mt-bench"]["probe"]["auroc"])
+
+
+def test_loso_single_class_training_does_not_crash():
+    n = 40
+    y = np.zeros(n, int)
+    y[:10] = 1
+    dataset = np.where(y == 1, "a", "b")  # holding out "a" leaves no positives to train on
+    X = np.random.default_rng(0).normal(size=(n, 3))
+    out = probe.leave_one_source_out(dataset, y, np.arange(n), {"probe": X}, [1.0])
+    assert np.isnan(out["a"]["probe"]["auroc"]) and out["a"]["n_positive"] == 10
+
+
+def test_run_train_writes_gate_and_generalization(trained):
+    cfg, run = trained
+    gate = _strict_json(run.path / "probes" / "gate.json")
+    assert isinstance(gate["passed"], bool)
+    for k in ("vs_b1", "vs_b2"):
+        assert set(gate[k]) == {"mean", "lo", "hi", "n_valid"} and gate[k]["n_valid"] >= 1
+    jb = probe.test_table(run)
+    assert gate["n_rows"] == len(jb) and gate["n_positive"] == int(jb.y.sum())
+    assert gate["positive_rate"] == pytest.approx(jb.y.mean())
+    for name in ("probe", "b1", "b2"):
+        assert set(gate["judgebench"][name]) == {"auroc", "pr_auc"}
+    assert set(gate["per_meta_split"]) == {"gpt"}
+    assert set(gate["per_meta_split"]["gpt"]) == {"n_rows", "n_positive", "probe", "b1", "b2"}
+    final = joblib.load(run.path / "probes" / "final_pre_01.joblib")
+    X = probe._load_layer(run, "pre", 1, jb.row.to_numpy())
+    assert gate["judgebench"]["probe"]["auroc"] == pytest.approx(
+        auroc(final.predict_proba(X)[:, 1], jb.y.to_numpy().astype(int)))
+    po = gate["pool_oof"]
+    assert po["report_only"] is True and po["vs_b1"]["n_valid"] >= 1 and po["vs_b2"]["n_valid"] >= 1
+    gen = _strict_json(run.path / "probes" / "generalization.json")
+    pool = pd.read_parquet(run.path / "probes" / "pool_table.parquet")
+    assert set(gen) == {"rb-chat", "mt-bench"}
+    for ds, r in gen.items():
+        sub = pool[pool.dataset == ds]
+        assert r["n_rows"] == len(sub) and r["n_positive"] == int(sub.y.sum())
+        assert set(r) == {"n_rows", "n_positive", "probe", "b1", "b2"}
+        assert set(r["probe"]) == {"auroc", "pr_auc"}
+
+
+def test_gate_bootstrap_uses_at_least_n_boot(trained):
+    cfg, run = trained
+    gate = _strict_json(run.path / "probes" / "gate.json")
+    assert gate["vs_b1"]["n_valid"] <= cfg.probe.n_boot
+    assert gate["vs_b1"]["n_valid"] >= 0.9 * cfg.probe.n_boot
+
+
+def test_gate_refuses_yield_run(v2_run):
+    cfg, run, data = v2_run()
+    tg = data["targets"].copy()
+    test = tg.role == "test"
+    for c in ("y1", "y2"):
+        tg[c] = tg[c].astype("boolean")
+        tg.loc[test, c] = pd.NA
+    tg.to_parquet(run.path / "targets.parquet")
+    with pytest.raises(ValueError, match="gate can't run on a yield run"):
+        probe.run_gate_and_generalization(cfg, run)

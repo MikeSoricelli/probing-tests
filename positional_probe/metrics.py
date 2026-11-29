@@ -2,6 +2,7 @@
 from typing import Callable, NamedTuple
 
 import numpy as np
+import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score
 
 
@@ -13,6 +14,8 @@ class BootResult(NamedTuple):
 
 
 def _two_class(y) -> np.ndarray | None:
+    if pd.isna(np.asarray(y, dtype=object)).any():
+        raise ValueError("y contains missing labels (masked yield-run labels?); score only rows with real labels")
     y = np.asarray(y).astype(bool)
     return y if len(np.unique(y)) == 2 else None
 
