@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .config import Config, LayerSelectionError, check_layers, load_config
 from .evaluate import run_evaluate
-from .extract import run_extract
+from .extract import merge_extract, run_extract
 from .generate import merge_generate, prepare_generate, run_generate
 from .generate_vllm import STAGE as VLLM_STAGE, merge_generate_vllm, run_generate_vllm
 from .probe import run_train
@@ -27,9 +27,10 @@ STAGES: dict[str, Callable[[Config, RunDir], None]] = {
 
 
 # GPU stages that can run sharded: stage -> (run_fn(cfg, run, shard=(k, n)), merge_fn(cfg, run, n)).
-# Later tasks register extract/steer/evaluate here.
+# Later tasks register steer/evaluate here.
 SHARDABLE: dict[str, tuple[Callable, Callable]] = {
     "generate": (run_generate, merge_generate),
+    "extract": (run_extract, merge_extract),
     # vLLM generation: its own worker/chunk name so `_worker` can dispatch it; merge marks "generate" done.
     VLLM_STAGE: (run_generate_vllm, merge_generate_vllm),
 }

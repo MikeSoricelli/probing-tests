@@ -57,8 +57,6 @@ class Label:
 @dataclass(frozen=True)
 class Rendered:
     text: str
-    end_first: int
-    end_second: int
 
 
 def label_candidates(cfg: Config) -> list[str]:
@@ -122,16 +120,7 @@ def render(item: pd.Series, run: int, tokenizer, template: str, fallback: bool) 
     content = TEMPLATES[template].format(
         question=item.question, la=la, ra=ra, lb=lb, rb=rb, label_list=" or ".join(sorted([la, lb])))
     text = _wrap(content, tokenizer, fallback)
-    ends = []
-    start = 0
-    for label in (la, lb):
-        marker = f"[End of Response {label}]"
-        pos = text.find(marker, start)
-        if pos < 1 or text[pos - 1] != "\n":
-            raise ValueError(f"marker {marker!r} not found in rendered prompt")
-        ends.append(pos - 1)
-        start = pos + len(marker)
-    return Rendered(text, ends[0], ends[1])
+    return Rendered(text)
 
 
 def truncate_generation(generation: str, hit_limit: bool) -> tuple[str, str]:

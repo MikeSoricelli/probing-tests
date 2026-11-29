@@ -218,7 +218,7 @@ def test_shard_arg_and_non_shardable_gpus(capsys):
     for bad in ("4/4", "x", "1"):
         with pytest.raises(argparse.ArgumentTypeError):
             _shard_arg(bad)
-    assert main(["extract", "configs/tiny_test.yaml", "--gpus", "2"]) == 1
+    assert main(["train", "configs/tiny_test.yaml", "--gpus", "2"]) == 1
     assert "--gpus" in capsys.readouterr().err
 
 
