@@ -256,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "yield-check":
         try:
             return yield_check(cfg, args.config, overrides, args.gpus, args.force)
-        except (StaleRunError, ShardError) as e:
+        except (StaleRunError, ShardError, PrecisionMismatchError, LayerSelectionError, DropBudgetError) as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
     run = RunDir(cfg, force=args.force)

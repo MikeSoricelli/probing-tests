@@ -284,3 +284,17 @@ def test_forced_rerun_rewrites_provenance(tmp_path):
     meta = json.loads(meta_path.read_text())
     assert meta["config_hash"] == config_hash(new_cfg) and meta["quant"] == "none"
     assert yaml.safe_load((run / "config.yaml").read_text())["data"]["limit"] == 3
+
+
+@pytest.mark.parametrize("exc_name", ["PrecisionMismatchError", "LayerSelectionError", "DropBudgetError"])
+def test_yield_check_errors_are_clean_exits(monkeypatch, tmp_path, capsys, exc_name):
+    import positional_probe.cli as cli
+    from positional_probe import config, runs, targets
+    exc = next(getattr(m, exc_name) for m in (runs, config, targets) if hasattr(m, exc_name))
+
+    def bad(*a, **k):
+        raise exc("yield went wrong")
+    monkeypatch.setattr(cli, "yield_check", bad)
+    assert main(["yield-check", "configs/tiny_test.yaml", "--output-dir", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "error" in err and "yield went wrong" in err and "Traceback" not in err

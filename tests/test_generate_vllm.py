@@ -41,6 +41,10 @@ def test_completion_row_truncates_client_side():
     cut = NS(text="rambling", token_ids=[1] * 4, finish_reason="length")
     row = _completion_row(t, {"a": ("Fox", "Owl")}, cut, "unsteered")
     assert row["hit_limit"] is True and row["stop_reason"] == "limit" and row["written_verdict"] is None
+    # spec 5.2: hit_limit means truncated by the token limit, not by "Final verdict"
+    late = NS(text="reasoning\nFinal verdict: Response Fox and more", token_ids=[1] * 4, finish_reason="length")
+    row = _completion_row(t, {"a": ("Fox", "Owl")}, late, "unsteered")
+    assert row["stop_reason"] == "final_verdict" and row["hit_limit"] is False
 
 
 def test_vllm_import_isolated():

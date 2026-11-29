@@ -115,8 +115,9 @@ def _rows(table: pd.DataFrame, labels: dict[str, tuple[str, str]], outs, setting
     rows = []
     for (_, t), (raw, n, hit) in zip(table.iterrows(), outs):
         text, reason = truncate_generation(raw, hit)
+        # spec 5.2: hit_limit = truncated by the token limit, not by "Final verdict"
         rows.append({"item_id": t.item_id, "run": t.run, "setting": setting, "engine": "hf", "text": text,
-                     "n_gen_tokens": n, "stop_reason": reason, "hit_limit": hit,
+                     "n_gen_tokens": n, "stop_reason": reason, "hit_limit": reason == "limit",
                      "written_verdict": parse_written_verdict(raw, labels[t.item_id])})
     return rows
 

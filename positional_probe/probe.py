@@ -259,7 +259,7 @@ def run_train(cfg: Config, run: RunDir) -> None:
         is_primary = (pos, layer) == (primary_pos, primary)
         cells.append({"position": pos, "layer": layer, "auroc": auroc(s, y), "pr_auc": pr_auc(s, y),
                       "n_rows": int(len(y)), "n_positive": int(y.sum()),
-                      "C": None if is_primary else median_C, "fixed_C": not is_primary,
+                      "C": None if is_primary else fold_C, "fixed_C": not is_primary,  # per outer fold
                       "C_source": None if is_primary else "primary_fold",
                       "post_final_norm": layer == n_layers - 1})
 

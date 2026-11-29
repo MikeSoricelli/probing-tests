@@ -123,11 +123,18 @@ def render(item: pd.Series, run: int, tokenizer, template: str, fallback: bool) 
     return Rendered(text)
 
 
+DANGLING = " \t\r\n*#_`"  # whitespace and markdown openers stripped before a cut marker
+
+
 def truncate_generation(generation: str, hit_limit: bool) -> tuple[str, str]:
-    """Cut at the first verdict marker (dropping it and anything after); report why generation stopped."""
+    """Cut at the first verdict marker (dropping it and anything after); report why generation stopped.
+
+    At a marker cut, markdown left dangling before it (`**`, `###`, `_`, backticks) is stripped too, so the
+    stub does not follow an unclosed emphasis or heading.
+    """
     pos = generation.find(MARKER)
     if pos >= 0:
-        return generation[:pos].rstrip(), "final_verdict"
+        return generation[:pos].rstrip(DANGLING), "final_verdict"
     return generation.rstrip(), "limit" if hit_limit else "eos"
 
 

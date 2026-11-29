@@ -172,3 +172,13 @@ def test_merge_generate_records_model_dims(tmp_path, monkeypatch):
     meta = json.loads((run.path / "metadata.json").read_text())
     assert meta["n_layers"] == 7 and meta["d_model"] == 48
     assert meta["model"] == cfg.model.name and meta["quant"] == "none"
+
+
+def test_hf_rows_hit_limit_means_cut_by_the_limit():
+    from positional_probe.generate import _rows
+
+    table = pd.DataFrame({"item_id": ["a", "a", "a"], "run": [1, 2, 1]})
+    outs = [("r Final verdict: Response Fox more", 16, True), ("rambling", 16, True), ("short", 3, False)]
+    rows = _rows(table, {"a": ("Fox", "Owl")}, outs, "unsteered")
+    assert [r["stop_reason"] for r in rows] == ["final_verdict", "limit", "eos"]
+    assert [r["hit_limit"] for r in rows] == [False, True, False]

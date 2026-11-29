@@ -23,6 +23,7 @@ def test_report_sections_present(synthetic_run_dir):
     for f in FIGURES:
         assert (synthetic_run_dir / "figures" / f"{f}.png").stat().st_size > 0
     assert not (synthetic_run_dir / "figures" / "p_hist.png").exists()
+    assert "median C" not in text and "C the primary cell chose" in text
 
 
 def test_report_exploratory_banner_on_gate_fail(report_run):

@@ -208,6 +208,9 @@ def _labels(run: Path, cfg: dict) -> str:
     targets = _read_parquet(run / "targets.parquet")
     if targets is None:
         return _unavailable("targets.parquet")
+    yield_run = (cfg.get("data") or {}).get("sample") == "yield"
+    if yield_run:  # JudgeBench labels are never shown before the probe is fixed (spec 10)
+        targets = targets[targets.role != "test"]
     kept = targets[~targets.dropped]
     pos = kept.y1.fillna(False).astype(bool) | kept.y2.fillna(False).astype(bool)
     rows = []
@@ -221,6 +224,8 @@ def _labels(run: Path, cfg: dict) -> str:
                      "recency": int((slots == "recency").sum())})
     parts = ["A positive row is a run whose verdict differs from the pair's reference verdict sign(c). "
              "Slot split counts positive pairs by the slot favoured in the positive run.", md_table(pd.DataFrame(rows))]
+    if yield_run:
+        parts.insert(0, "Yield run: JudgeBench (test) pairs are excluded, so their labels stay unseen.")
     sweep = _read_json(run / "probes" / "sweep.json")
     if sweep:
         parts.append(f"Pool positive rate used by the probe: {sweep['positive_rate']:.3f}.")
@@ -263,7 +268,8 @@ def _sweep(run: Path) -> str:
                          for n in ("b1", "b2") if n in sweep])
     return "\n\n".join([
         f"Pool out-of-fold AUROC of the position-driven probe. Primary cell: position `{prim['position']}`, "
-        f"layer {prim['layer']} (C tuned in nested CV there; other cells reuse the primary folds' median C). "
+        f"layer {prim['layer']} (C tuned in nested CV there; in each outer fold, other cells reuse the C the "
+        "primary cell chose on that fold). "
         "The last layer is read post-final-norm, so it is not comparable with the earlier residual-stream layers.",
         md_table(grid), md_table(base), "![AUROC by layer](figures/auroc_sweep.png)"])
 

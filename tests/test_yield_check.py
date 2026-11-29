@@ -52,7 +52,7 @@ def test_test_role_has_no_labels():
     assert set(s["test_quality"]) == TEST_KEYS
     masked = mask_test_labels(pd.concat([pool, test], ignore_index=True))
     t = masked[masked.role == "test"]
-    for col in ("y1", "y2", "slot", "consistent", "c", "c_gold", "p"):
+    for col in ("y1", "y2", "slot", "consistent", "c", "c_gold", "p", "d1", "d2", "abs_c"):
         assert t[col].isna().all(), col
     assert masked[masked.role == "pool"].y1.notna().all()
     assert masked[masked.role == "pool"].c.notna().all()
@@ -60,6 +60,37 @@ def test_test_role_has_no_labels():
     # the summary works on masked targets too
     s2 = yield_summary(masked, _logits(masked), None, {"rb-chat": 1000}, Y, Q)
     assert s2["projected_positives"] == s["projected_positives"]
+
+
+def test_masking_hides_near_tie_drops_of_test_rows():
+    test = _pairs("judgebench", "test", 10, drops=["near_tie"] * 3 + ["label_mass", "too_long"])
+    pool = _pairs("rb-chat", "pool", 10, drops=["near_tie"])
+    masked = mask_test_labels(pd.concat([pool, test], ignore_index=True))
+    t = masked[masked.role == "test"]
+    assert "near_tie" not in set(t.drop_reason.dropna())  # |c| < eps is label-derived
+    assert list(t.drop_reason.dropna()) == ["label_mass", "too_long"]  # quality drops stay visible
+    assert int(t.dropped.sum()) == 2
+    assert (masked[masked.role == "pool"].drop_reason == "near_tie").sum() == 1
+
+
+def test_report_on_a_yield_run_shows_no_judgebench_labels(tmp_path):
+    import yaml
+    from conftest import write_v2_run
+
+    from positional_probe.config import config_to_dict, load_config
+    from positional_probe.report import build_report
+
+    root = tmp_path / "y"
+    data = write_v2_run(root, n_pool=24, n_test=24)
+    mask_test_labels(data["targets"]).to_parquet(root / "targets.parquet")
+    cfg = load_config("configs/tiny_test.yaml", {"data.sample": "yield"})
+    (root / "config.yaml").write_text(yaml.safe_dump(config_to_dict(cfg), sort_keys=False))
+    text = build_report(root).read_text()
+    labels = text.split("## 2. Labels and yield")[1].split("## 3.")[0]
+    assert "judgebench" not in labels and "rb-chat" in labels
+    data_sec = text.split("## 1. Data and drops")[1].split("## 2.")[0]
+    jb = [l for l in data_sec.splitlines() if l.startswith("| judgebench")]
+    assert jb and all("near_tie" not in l for l in jb)
 
 
 def test_stop_on_low_projection():

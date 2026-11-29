@@ -10,18 +10,27 @@ import pandas as pd
 from positional_probe.config import QualityCfg, YieldCfg
 from positional_probe.targets import budget_breaches
 
-LABEL_COLUMNS = ("y1", "y2", "slot", "consistent", "c", "c_gold", "p")
+# d1/d2 are signed per-order verdicts and abs_c is |reference margin|: with the labels they reveal PC.
+LABEL_COLUMNS = ("y1", "y2", "slot", "consistent", "c", "c_gold", "p", "d1", "d2", "abs_c")
+LABEL_DROPS = ("near_tie",)  # drop reasons decided by |c|, i.e. by the labels
 QUALITY_DROPS = ("label_mass", "tie", "too_long")  # near_tie is a design choice, not a quality failure
 
 
 def mask_test_labels(targets: pd.DataFrame) -> pd.DataFrame:
-    """Null every label-bearing column for role "test", so JudgeBench labels are never shown at this stage."""
+    """Null every label-bearing column for role "test", so JudgeBench labels are never shown at this stage.
+
+    Label-derived drops (near_tie) of test rows become "kept"; quality drops (label_mass, tie, too_long) stay.
+    """
     out = targets.copy()
     test = (out["role"] == "test").to_numpy()
     for col in ("y1", "y2", "consistent"):
         out[col] = out[col].astype("boolean")
-    for col in ("c", "c_gold", "p"):
+    for col in ("c", "c_gold", "p", "d1", "d2", "abs_c"):
         out[col] = out[col].astype(float)
+    label_drop = test & out["drop_reason"].isin(LABEL_DROPS).to_numpy()
+    out["drop_reason"] = out["drop_reason"].astype(object)
+    out.loc[label_drop, "drop_reason"] = None
+    out.loc[label_drop, "dropped"] = False
     out["slot"] = out["slot"].astype(object)
     for col in LABEL_COLUMNS:
         out.loc[test, col] = pd.NA if col in ("y1", "y2", "consistent") else (None if col == "slot" else np.nan)

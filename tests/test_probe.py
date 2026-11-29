@@ -245,7 +245,8 @@ def test_sweep_json_contents(trained):
         if (pos, layer) == ("pre", 1):
             assert c["fixed_C"] is False and c["C"] is None
         else:
-            assert c["fixed_C"] is True and c["C"] == pytest.approx(sweep["median_C"])
+            # each outer fold reuses the C the primary cell chose on that fold
+            assert c["fixed_C"] is True and c["C"] == pytest.approx(folds_C) and c["C_source"] == "primary_fold"
     assert cells[("pre", 2)]["auroc"] > 0.8  # strong planted signal
     for name in ("b1", "b2"):
         assert set(sweep[name]) == {"auroc", "pr_auc"}

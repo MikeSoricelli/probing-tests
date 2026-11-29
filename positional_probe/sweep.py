@@ -192,7 +192,8 @@ class Steerer:
         g = cfg.generate
         outs = generate_hf(self.model, self.tok, prompts, g.max_new_tokens, g.batch_size, hook_factory=gen_f)
         lab = items[["label_x", "label_y"]]
-        texts = [truncate_generation(raw, hit)[0] for raw, _, hit in outs]
+        cuts = [truncate_generation(raw, hit) for raw, _, hit in outs]
+        texts = [text for text, _ in cuts]
         written = [parse_written_verdict(raw, tuple(lab.loc[i])) for (raw, _, _), i in zip(outs, table.item_id)]
         res = extract_batch(self.model, self.tok, prompts, [t + STUB for t in texts],
                             [(int(items.token_x[i]), int(items.token_y[i])) for i in table.item_id],
@@ -203,7 +204,7 @@ class Steerer:
             "setting_id": setting_id(setting), "direction": setting.direction, "seed": setting.seed,
             "mode": setting.mode, "layer": setting.layer, "alpha": float(setting.alpha),
             "logit_x": res.logit_x, "logit_y": res.logit_y, "label_mass": res.label_mass,
-            "reasoning_tokens": res.reasoning_tokens, "hit_limit": [hit for _, _, hit in outs],
+            "reasoning_tokens": res.reasoning_tokens, "hit_limit": [why == "limit" for _, why in cuts],
             "written_agrees": [_agrees(w, lx, ly, lab.label_x[i], lab.label_y[i])
                                for w, lx, ly, i in zip(written, res.logit_x, res.logit_y, table.item_id)],
             "fallback": [self.bank.uses_fallback(i, setting.direction) for i in table.item_id]})

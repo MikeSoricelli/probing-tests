@@ -575,3 +575,20 @@ def test_sharded_steer_matches_unsharded(tmp_path):
     assert not shard_items[0] & shard_items[1]  # both runs of an item stay in one shard
     assert (json.loads((run_u.path / "steering" / "selected.json").read_text())
             == json.loads((run.path / "steering" / "selected.json").read_text()))
+
+
+@pytest.mark.network
+def test_steerer_hit_limit_means_cut_by_the_limit(tmp_path, monkeypatch):
+    import positional_probe.sweep as sweep
+
+    cfg, run = _tiny_trained(tmp_path)
+    ctx = sweep._context(cfg, run)
+    ids = ctx.sets["selection"][:2]
+
+    def fake_generate(model, tok, prompts, *a, **k):  # every generation is cut at max_new_tokens
+        return [("x Final verdict: Response Fox" if i % 2 == 0 else "rambling", 16, True)
+                for i in range(len(prompts))]
+
+    monkeypatch.setattr(sweep, "generate_hf", fake_generate)
+    out = sweep.Steerer(cfg, run, ctx.bank, ctx.items)("selection", ids, BASELINE)
+    assert out.hit_limit.tolist() == [i % 2 == 1 for i in range(len(out))]

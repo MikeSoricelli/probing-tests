@@ -54,6 +54,13 @@ def test_truncate_at_first_marker():
     assert truncate_generation("abc", False) == ("abc", "eos")
 
 
+def test_truncate_strips_dangling_markdown():
+    t, why = truncate_generation("A is wrong.\n**Final verdict: Response Fox**", hit_limit=False)
+    assert t == "A is wrong." and why == "final_verdict"
+    assert truncate_generation("Done. \n### `_Final verdict: Response Owl", False)[0] == "Done."
+    assert truncate_generation("keep **bold**", False)[0] == "keep **bold**"  # only the cut end is cleaned
+
+
 def test_readout_ends_with_stub():
     text, why = readout_text("PROMPT", "reasoning Final verdict: Response Fox")
     assert text == "PROMPTreasoning" + STUB and why == "final_verdict"

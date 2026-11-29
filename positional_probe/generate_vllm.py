@@ -55,10 +55,9 @@ def prompt_token_ids(tokenizer, prompts: list[str]) -> list[list[int]]:
 
 def _completion_row(t, labels, comp, setting: str) -> dict:
     """One output row from a vLLM completion (text, token_ids, finish_reason), processed as the HF path does."""
-    hit = comp.finish_reason == "length"
-    text, reason = truncate_generation(comp.text, hit)
+    text, reason = truncate_generation(comp.text, comp.finish_reason == "length")
     return {"item_id": t.item_id, "run": t.run, "setting": setting, "engine": "vllm", "text": text,
-            "n_gen_tokens": len(comp.token_ids), "stop_reason": reason, "hit_limit": hit,
+            "n_gen_tokens": len(comp.token_ids), "stop_reason": reason, "hit_limit": reason == "limit",
             "written_verdict": parse_written_verdict(comp.text, labels[t.item_id])}
 
 
