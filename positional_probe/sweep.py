@@ -19,7 +19,8 @@ from .probe import _load_layer, _n_layers, available_layers, primary_layer
 from .prompts import render
 from .runs import RunDir
 from .shard import _write_parquet_atomic
-from .steer import (PrefixCache, delta_vector, mean_diff_direction, projection_std, random_directions,
+from .steer import _v1_delta_vector as delta_vector
+from .steer import (PrefixCache, mean_diff_direction, projection_std, random_directions,
                     ridge_direction)
 from .targets import compute_targets
 
