@@ -1,6 +1,17 @@
+# Checkpoints A/B: 3B debug run. Results are for debugging only, not findings.
 name: llama32_3b_smoke
 model:
   name: meta-llama/Llama-3.2-3B-Instruct
-  quant: auto
+  quant: none
+  dtype: bfloat16
+  batch_size: 4   # extraction keeps all layers' hidden states per forward pass
+prompt:
+  template: v2
 data:
   limit: 40
+yield:
+  n_pool: 60
+  n_test: 20
+steer:
+  selection_n: 20
+  reporting_pool_n: 40

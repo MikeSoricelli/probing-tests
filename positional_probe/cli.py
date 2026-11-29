@@ -18,6 +18,7 @@ from .probe import run_train
 from .report import build_report
 from .runs import PrecisionMismatchError, RunDir, StaleRunError
 from .shard import ShardError, clear_chunks, launch_workers
+from .targets import DropBudgetError
 from .sweep import (REPORT_STAGE, SELECT_STAGE, clear_steer, merge_steer_report, merge_steer_select,
                     prepare_steer_round, run_steer, run_steer_report, run_steer_select)
 from .yield_check import yield_summary, write_yield
@@ -25,6 +26,7 @@ from .yield_check import yield_summary, write_yield
 
 # The single stage registry; the notebook runs stages through it too.
 STAGES: dict[str, Callable[[Config, RunDir], None]] = {
+    "generate": run_generate,
     "extract": run_extract,
     "train": run_train,
     "steer": run_steer,
@@ -77,9 +79,11 @@ def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False, gpus: in
     print(f"{name}: running")
     if force and name in FORCE_CLEAR:
         FORCE_CLEAR[name](run)
-    if gpus > 1:
+    if name == "generate" and cfg.generate.engine == "vllm":
+        generate_vllm(cfg, run, gpus, config_path, overrides or {}, force=force)
+    elif gpus > 1 and (name in SHARDABLE or name in ROUNDS):
         run_sharded(name, cfg, run, gpus, config_path, overrides or {}, force=force)
-    else:
+    else:  # train and evaluate always run in-process (CPU / one GPU)
         STAGES[name](cfg, run)
     run.clear_done(order[order.index(name) + 1:])  # later stages were built on the old outputs
     return True
@@ -119,7 +123,7 @@ def generate_vllm(cfg: Config, run: RunDir, gpus: int, config_path: Path, overri
         PREPARE[VLLM_STAGE](cfg, run)
         SHARDABLE[VLLM_STAGE][0](cfg, run, shard=(0, 1))
         SHARDABLE[VLLM_STAGE][1](cfg, run, 1)
-    run.clear_done(list(STAGES))  # downstream stages were built on the old generations
+    run.clear_done(list(STAGES)[1:])  # everything after generate  # downstream stages were built on the old generations
     return True
 
 
@@ -138,7 +142,7 @@ def yield_check(cfg: Config, config_path: Path, overrides: dict, gpus: int, forc
             run_sharded("generate", ycfg, run, gpus, config_path, overrides, force=force)
         else:
             run_generate(ycfg, run)
-        run.clear_done(list(STAGES))
+        run.clear_done(list(STAGES)[1:])  # everything after generate
     else:
         print("skip generate: already done")
     if not run.stage_done("extract") or force:
@@ -191,6 +195,8 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--output-dir", help="override output_dir (parent of the run folder)")
         p.add_argument("--engine", choices=("hf", "vllm"), help="override generate.engine")
         p.add_argument("--gpus", type=int, default=1, help="shard GPU stages over this many GPUs")
+        if name == "run":
+            p.add_argument("--stop-after", choices=list(STAGES), help="run stages up to and including this one")
     w = sub.add_parser("_worker")  # internal: one shard of a stage, launched by --gpus
     w.add_argument("stage", choices=sorted(SHARDABLE))
     w.add_argument("config", type=Path)
@@ -217,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         SHARDABLE[args.stage][0](cfg, RunDir(cfg), shard=args.shard)
         return 0
 
-    if args.gpus > 1 and args.command not in (*SHARDABLE, *ROUNDS, "yield-check"):
+    if args.gpus > 1 and args.command not in (*SHARDABLE, *ROUNDS, "run", "yield-check"):
         print(f"error: stage '{args.command}' does not support --gpus > 1", file=sys.stderr)
         return 1
     overrides = _overrides(args)
@@ -251,6 +257,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     stages = list(STAGES) if args.command == "run" else [args.command]
+    if args.command == "run" and args.stop_after:
+        stages = stages[:stages.index(args.stop_after) + 1]
     stage = stages[0]
     try:
         for stage in stages:
@@ -264,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
               f"in {run.path}; re-run extract with --force (it recomputes everything downstream), or use "
               "the recorded model/quant/dtype.", file=sys.stderr)
         return 1
-    except (StageOrderError, LayerSelectionError, ShardError) as e:
+    except (StageOrderError, LayerSelectionError, ShardError, DropBudgetError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     if args.command == "run":

@@ -466,7 +466,7 @@ def test_force_clears_steer_chunks(tmp_path, monkeypatch):
 
     cfg = _cfg(output_dir=str(tmp_path))
     run = RunDir(cfg)
-    for stage in ("extract", "train"):
+    for stage in ("generate", "extract", "train"):
         run.mark_done(stage)
     for rel in ("steering/selection/x.parquet", "shards/steer-select/shard_00-of-02.parquet",
                 "shards/steer-report/shard_00-of-02.parquet"):
@@ -515,7 +515,7 @@ def test_run_steer_end_to_end(tmp_path):
                                                               "report_test": n_test}
     assert not ((res.setting_id != "hf-unsteered") & (res.alpha == 0)).any()  # alpha 0 reuses the baseline
     sel_rows = res[res.set == "selection"]
-    assert sel_rows.setting_id.nunique() == 1 + 5 * 2 * 2  # baseline + 5 combos x layers {0, 1} x alphas {-1, 1}
+    assert sel_rows.setting_id.nunique() == 1 + 5 * 2 * 1  # baseline + 5 combos x layers {0, 1} x alphas {1} (0 is the baseline)
     assert (sel_rows.groupby("setting_id").size() == 6).all()  # both orders of 3 pairs
     assert set(res.direction) >= {"slot", "detection", "random"} and set(res["mode"]) >= {"fixed", "gated"}
     assert res.label_mass.between(0, 1).all() and res.reasoning_tokens.notna().all()

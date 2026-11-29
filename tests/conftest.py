@@ -78,6 +78,10 @@ def two_split_table():
 
 # ---------------------------------------------------------------- steering selection fixtures
 
+# tiny_test.yaml relaxes the quality gate so a random model runs end to end; unit tests want the real one.
+STRICT_QUALITY = {"quality.min_label_mass": 0.9, "quality.drop_budget": 0.05, "quality.eps": 0.5}
+
+
 @pytest.fixture
 def cfg():
     from positional_probe.config import load_config
@@ -178,7 +182,7 @@ def v2_run(tmp_path):
 
     def make(overrides=None, **kw):
         cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), "probe.n_splits": 3,
-                                                     **(overrides or {})})
+                                                     **STRICT_QUALITY, **(overrides or {})})
         run = RunDir(cfg)
         return cfg, run, write_v2_run(run.path, **kw)
     return make
@@ -219,7 +223,7 @@ def write_report_run(root, *, gate_passed=True, low_mass=None, engine="hf", mode
     root = Path(root)
     data = write_v2_run(root, n_pool=n, n_test=n, low_mass=low_mass)
     targets = data["targets"]
-    cfg = load_config("configs/tiny_test.yaml", {"model.name": model, "generate.engine": engine})
+    cfg = load_config("configs/tiny_test.yaml", {"model.name": model, "generate.engine": engine, **STRICT_QUALITY})
     (root / "config.yaml").write_text(yaml.safe_dump(config_to_dict(cfg), sort_keys=False))
     (root / "stages").mkdir(exist_ok=True)
     probes = root / "probes"
