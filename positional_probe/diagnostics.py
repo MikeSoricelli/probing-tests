@@ -9,6 +9,8 @@ import json
 import numpy as np
 import pandas as pd
 
+from sklearn.model_selection import StratifiedGroupKFold
+
 from .config import LEARNING_CURVE, MATCH, SHUFFLE, Config, rng
 from .metrics import auroc
 from .probe import (_cell, _json_safe, _load_layer, fit_logistic, oof_scores, primary_layer, test_table)
@@ -52,6 +54,26 @@ def matched_auroc(score, y, abs_c, dataset, gen: np.random.Generator) -> dict:
 
 # ---------------------------------------------------------------- shared helpers
 
+def _auc(score, y) -> float:
+    """AUROC, NaN when any score is non-finite (a fold that could not be scored) or y has one class."""
+    return auroc(score, y) if np.isfinite(score).all() else float("nan")
+
+
+def _n_scored(score) -> int:
+    return int(np.isfinite(score).sum())
+
+
+def _min_inner_train(y, groups, folds) -> int:
+    """Smallest training set any inner CV of fit_logistic sees (same splitter as fit_logistic), over the outer folds."""
+    sizes = []
+    for k in np.unique(folds):
+        te = folds == k
+        yy, gg = y[~te], groups[~te]
+        cv = StratifiedGroupKFold(min(5, len(np.unique(gg))))
+        sizes += [len(tr) for tr, _ in cv.split(yy, yy, gg)]
+    return min(sizes)
+
+
 def _tuned(cfg: Config, pca_k: int | None = None):
     return lambda X, y, g: fit_logistic(X, y, g, cfg.probe.C_grid, pca_k=pca_k)
 
@@ -79,7 +101,7 @@ def _jb_auroc(fit_fn, X, y, groups, jb: pd.DataFrame, X_jb) -> float:
     """JudgeBench AUROC of a whole-pool refit (NaN when the fit is impossible)."""
     if len(np.unique(y)) < 2:
         return float("nan")
-    return auroc(fit_fn(X, y, groups).predict_proba(X_jb)[:, 1], jb.y.to_numpy().astype(int))
+    return _auc(fit_fn(X, y, groups).predict_proba(X_jb)[:, 1], jb.y.to_numpy().astype(int))
 
 
 def _with_lengths(run: RunDir, t: pd.DataFrame) -> pd.DataFrame:
@@ -106,7 +128,7 @@ def shuffled_control(cfg: Config, run: RunDir) -> dict:
     y_shuf = shuffle_pair_labels(pool, rng(cfg, SHUFFLE))
     X = _load_layer(run, pos, layer, pool.row.to_numpy())
     score = _safe_oof(_tuned(cfg), X, y_shuf, pool.group_key.to_numpy(), pool.fold.to_numpy())
-    return {"auroc": auroc(score, y_shuf)}
+    return {"auroc": _auc(score, y_shuf), "n_scored": _n_scored(score)}
 
 
 def length_only(cfg: Config, run: RunDir) -> dict:
@@ -115,7 +137,8 @@ def length_only(cfg: Config, run: RunDir) -> dict:
     y, groups, folds = _arrays(pool)
     X = pool[LENGTH_COLUMNS].to_numpy(float)
     fit = _tuned(cfg)
-    return {"pool": auroc(_safe_oof(fit, X, y, groups, folds), y),
+    score = _safe_oof(fit, X, y, groups, folds)
+    return {"pool": _auc(score, y), "n_scored": _n_scored(score),
             "judgebench": _jb_auroc(fit, X, y, groups, jb, jb[LENGTH_COLUMNS].to_numpy(float))}
 
 
@@ -138,30 +161,31 @@ def learning_curve(cfg: Config, run: RunDir) -> pd.DataFrame:
         y, groups, folds = _arrays(sub)
         X = _load_layer(run, pos, layer, sub.row.to_numpy())
         fit = _tuned(cfg)
-        rows.append({"frac": frac, "n_pos_rows": int(y.sum()),
-                     "pool_oof_auroc": auroc(_safe_oof(fit, X, y, groups, folds), y),
-                     "judgebench_auroc": _jb_auroc(fit, X, y, groups, jb, X_jb)})
-    return pd.DataFrame(rows, columns=["frac", "n_pos_rows", "pool_oof_auroc", "judgebench_auroc"])
+        score = _safe_oof(fit, X, y, groups, folds)
+        rows.append({"frac": frac, "n_pos_rows": int(y.sum()), "pool_oof_auroc": _auc(score, y),
+                     "judgebench_auroc": _jb_auroc(fit, X, y, groups, jb, X_jb), "n_scored": _n_scored(score)})
+    return pd.DataFrame(rows, columns=["frac", "n_pos_rows", "pool_oof_auroc", "judgebench_auroc", "n_scored"])
 
 
 def pca_probe(cfg: Config, run: RunDir) -> pd.DataFrame:
-    """PCA(k) logistic probe at the primary cell. k >= min(smallest training fold, d) is skipped with a note."""
+    """PCA(k) logistic probe at the primary cell. k >= min(smallest inner-CV training set, d) is skipped with a note."""
     pos, layer = cfg.probe.primary_position, primary_layer(cfg, run)
     pool, jb = _pool(run), test_table(run)
     y, groups, folds = _arrays(pool)
     X = _load_layer(run, pos, layer, pool.row.to_numpy())
     X_jb = _load_layer(run, pos, layer, jb.row.to_numpy())
-    limit = min(int(min((folds != k).sum() for k in np.unique(folds))), X.shape[1])
+    limit = min(_min_inner_train(y, groups, folds), X.shape[1])
     rows = []
     for k in cfg.probe.pca_k:
         if k >= limit:
-            rows.append({"k": k, "pool_oof_auroc": float("nan"), "judgebench_auroc": float("nan"),
-                         "note": f"skipped: k={k} >= min(n_train_rows, d)={limit}"})
+            rows.append({"k": k, "pool_oof_auroc": float("nan"), "judgebench_auroc": float("nan"), "n_scored": 0,
+                         "note": f"skipped: k={k} >= min(inner_train_rows, d)={limit}"})
             continue
         fit = _tuned(cfg, pca_k=k)
-        rows.append({"k": k, "pool_oof_auroc": auroc(_safe_oof(fit, X, y, groups, folds), y),
-                     "judgebench_auroc": _jb_auroc(fit, X, y, groups, jb, X_jb), "note": None})
-    return pd.DataFrame(rows, columns=["k", "pool_oof_auroc", "judgebench_auroc", "note"]).astype({"note": object})
+        score = _safe_oof(fit, X, y, groups, folds)
+        rows.append({"k": k, "pool_oof_auroc": _auc(score, y), "judgebench_auroc": _jb_auroc(fit, X, y, groups, jb, X_jb),
+                     "n_scored": _n_scored(score), "note": None})
+    return pd.DataFrame(rows, columns=["k", "pool_oof_auroc", "judgebench_auroc", "n_scored", "note"]).astype({"note": object})
 
 
 # ---------------------------------------------------------------- stage

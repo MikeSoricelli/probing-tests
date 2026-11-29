@@ -26,7 +26,7 @@ def trained(tmp_path_factory):
                                                  "probe.n_splits": 3, "probe.pca_k": [2, 4, 64],
                                                  "probe.n_boot": 50})
     run = RunDir(cfg)
-    write_v2_run(run.path, n_layers=N_LAYERS)
+    write_v2_run(run.path, n_layers=N_LAYERS, n_pool=300, n_test=40)
     run_train(cfg, run)
     return cfg, run
 
@@ -67,7 +67,7 @@ def test_matched_sample_picks_nearest_abs_c_without_replacement():
 def test_learning_curve_monotone_n(trained):
     cfg, run = trained
     lc = diagnostics.learning_curve(cfg, run)
-    assert list(lc.columns) == ["frac", "n_pos_rows", "pool_oof_auroc", "judgebench_auroc"]
+    assert list(lc.columns) == ["frac", "n_pos_rows", "pool_oof_auroc", "judgebench_auroc", "n_scored"]
     assert list(lc.frac) == cfg.probe.curve_fracs
     assert (lc.n_pos_rows.diff().dropna() >= 0).all()
     full = _primary_oof(run, cfg)
@@ -99,7 +99,7 @@ def test_pca_fit_inside_fold(trained):
 def test_pca_probe_rows_and_skips(trained):
     cfg, run = trained
     out = diagnostics.pca_probe(cfg, run)
-    assert list(out.columns) == ["k", "pool_oof_auroc", "judgebench_auroc", "note"]
+    assert list(out.columns) == ["k", "pool_oof_auroc", "judgebench_auroc", "n_scored", "note"]
     assert list(out.k) == [2, 4, 64]
     ok, skipped = out[out.k < 8], out[out.k == 64].iloc[0]  # d_model is 8
     assert ok.pool_oof_auroc.notna().all() and ok.note.isna().all()
@@ -124,7 +124,7 @@ def test_shuffled_control_near_chance_and_length_only_keys(trained):
     cfg, run = trained
     d = _strict_json(run.path / "probes" / "diagnostics.json")
     assert abs(d["shuffled"]["auroc"] - 0.5) < 0.2
-    assert set(d["length_only"]) == {"pool", "judgebench"}
+    assert set(d["length_only"]) == {"pool", "n_scored", "judgebench"}
 
 
 # ---------------------------------------------------------------- run_train output
@@ -146,3 +146,37 @@ def test_planted_probe_beats_length_only(trained):
     cfg, run = trained
     d = _strict_json(run.path / "probes" / "diagnostics.json")
     assert d["length_only"]["pool"] < _primary_oof(run, cfg).pipe(lambda o: auroc(o.score, o.y))
+
+
+# ---------------------------------------------------------------- NaN safety and PCA size limit
+
+def test_unscorable_fold_gives_nan_not_exception(trained):
+    import dataclasses
+    cfg, run = trained
+    tiny = dataclasses.replace(cfg, probe=dataclasses.replace(cfg.probe, curve_fracs=[0.02, 1.0]))
+    lc = diagnostics.learning_curve(tiny, run)  # one group: the other folds are empty or train on one class
+    assert np.isnan(lc.pool_oof_auroc.iloc[0]) and lc.n_scored.iloc[0] < lc.n_scored.iloc[-1]
+    assert lc.n_scored.iloc[-1] == len(_primary_oof(run, cfg))
+    assert np.isfinite(lc.pool_oof_auroc.iloc[-1])
+
+
+def test_auc_nan_when_any_score_nonfinite():
+    assert np.isnan(diagnostics._auc(np.array([0.1, np.nan, 0.9]), np.array([0, 1, 1])))
+    assert diagnostics._auc(np.array([0.1, 0.5, 0.9]), np.array([0, 0, 1])) == 1.0
+
+
+def test_pca_skip_uses_inner_training_size(v2_run):
+    cfg, run, _ = v2_run({"probe.pca_k": [10]}, n_pool=120, n_test=20, d_model=300)
+    pool_table(run)
+    t = pd.read_parquet(run.path / "probes" / "pool_table.parquet")
+    y, groups, folds = t.y.to_numpy().astype(int), t.group_key.to_numpy(), t.fold.to_numpy()
+    inner = diagnostics._min_inner_train(y, groups, folds)
+    outer = min(int((folds != k).sum()) for k in np.unique(folds))
+    assert inner < outer
+    import dataclasses
+    band = (inner + outer) // 2  # passes the outer-size check, would fail PCA.fit inside the inner CV
+    cfg2 = dataclasses.replace(cfg, probe=dataclasses.replace(cfg.probe, pca_k=[inner - 1, band]))
+
+    out = diagnostics.pca_probe(cfg2, run)
+    assert pd.isna(out.note.iloc[0]) and np.isfinite(out.pool_oof_auroc.iloc[0])
+    assert "skipped" in out.note.iloc[1]

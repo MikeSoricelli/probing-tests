@@ -192,7 +192,7 @@ def trained(tmp_path_factory):
     cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path_factory.mktemp("train")),
                                                  "probe.n_splits": 3})
     run = RunDir(cfg)
-    write_v2_run(run.path, n_layers=N_LAYERS)
+    write_v2_run(run.path, n_layers=N_LAYERS, n_pool=300, n_test=40)
     run_train(cfg, run)
     return cfg, run
 
