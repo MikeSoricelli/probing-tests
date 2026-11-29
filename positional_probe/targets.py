@@ -49,6 +49,13 @@ def compute_targets(logits: pd.DataFrame, items: pd.DataFrame, quality: QualityC
 
     ext1 = r1["drop_reason"].reindex(ids).to_numpy()
     ext2 = r2["drop_reason"].reindex(ids).to_numpy()
+    for iid, a, b, x1, x2 in zip(ids, ext1, ext2, t.d1, t.d2):
+        a, b = _none_if_nan(a), _none_if_nan(b)
+        bad = [r for r in (a, b) if r not in (None, "too_long")]
+        if bad:
+            raise ValueError(f"item {iid}: unknown upstream drop_reason {bad[0]!r}")
+        if "too_long" not in (a, b) and (np.isnan(x1) or np.isnan(x2)):
+            raise ValueError(f"item {iid}: NaN logits without a too_long drop_reason")
     too_long = np.array([_none_if_nan(a) == "too_long" or _none_if_nan(b) == "too_long" for a, b in zip(ext1, ext2)])
     mass1 = r1["label_mass"].reindex(ids).to_numpy()
     mass2 = r2["label_mass"].reindex(ids).to_numpy()
@@ -90,12 +97,22 @@ def budget_breaches(targets: pd.DataFrame, budget: float) -> list[tuple[str, flo
 
 
 def eps_sensitivity(targets_raw: pd.DataFrame, grid) -> pd.DataFrame:
-    """Pair counts, positives and PC per eps. targets_raw is computed with eps=0 (no near-tie filter)."""
-    kept = targets_raw[targets_raw["drop_reason"].isin([None, "near_tie"])]
+    """Pair counts, positives and PC (fraction of pairs picking the same response in both orders) per eps.
+
+    Consistency and positives are recomputed from d1/d2 for each eps, so targets computed with any eps work;
+    quality-dropped pairs (too_long, label_mass, tie) are excluded.
+    """
+    reason = targets_raw["drop_reason"]
+    kept = targets_raw[reason.isna() | (reason == "near_tie")]
+    c = (kept["d1"] - kept["d2"]) / 2
     rows = []
     for eps in grid:
-        sub = kept[(kept["abs_c"] >= eps) & (kept["abs_c"] > 0)]
-        n_pos = int((sub["y1"] | sub["y2"]).sum())
-        rows.append({"eps": eps, "n_pairs": len(sub), "n_positive_pairs": n_pos,
-                     "pc": n_pos / len(sub) if len(sub) else float("nan")})
+        sub = kept[(c.abs() >= eps) & (c.abs() > 0)]
+        ref_x = ((sub["d1"] - sub["d2"]) / 2 > 0).to_numpy()
+        y1 = (sub["d1"] > 0).to_numpy() != ref_x
+        y2 = (sub["d2"] < 0).to_numpy() != ref_x
+        consistent = (np.sign(sub["d1"]) * np.sign(sub["d2"]) < 0).to_numpy()
+        n = len(sub)
+        rows.append({"eps": eps, "n_pairs": n, "n_positive_pairs": int((y1 | y2).sum()),
+                     "pc": float(consistent.mean()) if n else float("nan")})
     return pd.DataFrame(rows, columns=["eps", "n_pairs", "n_positive_pairs", "pc"])

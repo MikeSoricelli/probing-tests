@@ -106,18 +106,57 @@ def test_budget_top_reason_label_mass_on_tie():
     assert budget_breaches(t, 0.05)[0][2] == "label_mass"
 
 
-def test_eps_sensitivity():
-    lg = pd.concat([_logits("a", 3, 0, 0, 1),        # c=1, primacy flip
-                    _logits("b", 0.6, 0, 0, 0.2),    # c=0.2 (near-tie for eps>=0.25), flip
-                    _logits("c", 2, 0, 0, -2),       # consistent, c=2
-                    _logits("d", 0, 0, 0, 1)],       # tie -> excluded
-                   ignore_index=True)
-    raw = compute_targets(lg, _items(list("abcd")), QualityCfg(eps=0.0))
+def _sens_logits():
+    return pd.concat([_logits("a", 2, 0, 2, 0),        # consistent, c=2
+                      _logits("b", 1.5, 0, 1.5, 0),    # consistent, c=1.5
+                      _logits("c", 0.7, 0, 0, -0.5),   # d1=.7, d2=-.5 -> consistent, c=0.6
+                      _logits("e", 3, 0, 0, 2.6),      # d1=3, d2=2.6 -> flip, c=0.2
+                      _logits("d", 0, 0, 0, 1)],       # tie -> excluded
+                     ignore_index=True)
+
+
+EXPECTED_SENS = {"n_pairs": [4, 3, 3, 2], "n_positive_pairs": [1, 0, 0, 0], "pc": [0.75, 1.0, 1.0, 1.0]}
+
+
+def test_eps_sensitivity_pc_is_consistent_fraction():
+    raw = compute_targets(_sens_logits(), _items(list("abced")), QualityCfg(eps=0.0))
     s = eps_sensitivity(raw, [0, 0.25, 0.5, 1])
     assert list(s.columns) == ["eps", "n_pairs", "n_positive_pairs", "pc"]
-    assert s.n_pairs.tolist() == [3, 2, 2, 2]
-    assert s.n_positive_pairs.tolist() == [2, 1, 1, 1]
-    assert s.pc.tolist() == pytest.approx([2 / 3, 0.5, 0.5, 0.5])
+    assert s.n_pairs.tolist() == EXPECTED_SENS["n_pairs"]
+    assert s.n_positive_pairs.tolist() == EXPECTED_SENS["n_positive_pairs"]
+    assert s.pc.tolist() == pytest.approx(EXPECTED_SENS["pc"])
+    assert (s.pc != s.n_positive_pairs / s.n_pairs).all()
+
+
+def test_eps_sensitivity_independent_of_input_eps():
+    for eps in (0.0, 0.5, 1.0):
+        raw = compute_targets(_sens_logits(), _items(list("abced")), QualityCfg(eps=eps))
+        s = eps_sensitivity(raw, [0, 0.25, 0.5, 1])
+        assert s.n_pairs.tolist() == EXPECTED_SENS["n_pairs"]
+        assert s.pc.tolist() == pytest.approx(EXPECTED_SENS["pc"])
+
+
+def test_eps_sensitivity_nan_drop_reason_kept():
+    raw = compute_targets(_sens_logits(), _items(list("abced")), QualityCfg(eps=0.0))
+    raw["drop_reason"] = raw["drop_reason"].where(raw["drop_reason"].notna(), np.nan)
+    assert eps_sensitivity(raw, [0]).n_pairs.tolist() == [4]
+
+
+def test_c_negative_orientation():
+    t = targets_from(d1=1.0, d2=3.0)  # c = -1, reference Y; run 1 picks X -> positive, first slot favoured
+    assert (t.y1[0], t.y2[0], t.slot[0]) == (True, False, "primacy")
+    t = targets_from(d1=-3.0, d2=-1.0)  # c = -1; run 2 picks X (d2<0) -> positive, second slot favoured
+    assert (t.y1[0], t.y2[0], t.slot[0]) == (False, True, "recency")
+
+
+def test_nan_logits_without_too_long_raises():
+    with pytest.raises(ValueError, match="i"):
+        targets_from(d1=np.nan, d2=1.0)
+
+
+def test_unknown_upstream_drop_reason_raises():
+    with pytest.raises(ValueError, match="i"):
+        targets_from(d1=1.0, d2=-1.0, drop="label_mass")
 
 
 def test_drop_budget_error_is_runtime_error():
