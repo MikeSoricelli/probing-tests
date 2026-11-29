@@ -6,7 +6,10 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+import pandas as pd
+
 from .config import Config, LayerSelectionError, check_layers, load_config
+from .data import load_items
 from .evaluate import run_evaluate
 from .extract import merge_extract, run_extract
 from .generate import merge_generate, prepare_generate, run_generate
@@ -16,6 +19,7 @@ from .report import build_report
 from .runs import PrecisionMismatchError, RunDir, StaleRunError
 from .shard import ShardError, clear_chunks, launch_workers
 from .sweep import run_steer
+from .yield_check import yield_summary, write_yield
 
 # The single stage registry; the notebook runs stages through it too.
 STAGES: dict[str, Callable[[Config, RunDir], None]] = {
@@ -105,6 +109,44 @@ def generate_vllm(cfg: Config, run: RunDir, gpus: int, config_path: Path, overri
     return True
 
 
+def yield_check(cfg: Config, config_path: Path, overrides: dict, gpus: int, force: bool = False) -> int:
+    """Phase-1 checkpoint: generate + extract a yield sample, then summarise. Exit code 2 on any stop reason.
+
+    `cfg` is the user's config (overrides applied); the yield run is `<name>-yield` with data.sample=yield.
+    """
+    overrides = {**overrides, "name": f"{cfg.name}-yield", "data.sample": "yield"}
+    ycfg = load_config(config_path, overrides)
+    run = RunDir(ycfg, force=force)
+    if not run.stage_done("generate") or force:
+        if ycfg.generate.engine == "vllm":
+            generate_vllm(ycfg, run, gpus, config_path, overrides, force)
+        elif gpus > 1:
+            run_sharded("generate", ycfg, run, gpus, config_path, overrides, force=force)
+        else:
+            run_generate(ycfg, run)
+        run.clear_done(list(STAGES))
+    else:
+        print("skip generate: already done")
+    if not run.stage_done("extract") or force:
+        if gpus > 1:
+            run_sharded("extract", ycfg, run, gpus, config_path, overrides, force=force)
+        else:
+            run_extract(ycfg, run)
+    else:
+        print("skip extract: already done")
+    # Pool sizes come from the full (unsampled) item table.
+    full = load_items(load_config(config_path, {**overrides, "data.sample": None}))
+    pool = full[full["role"] == "pool"]
+    pool_sizes = {str(k): int(v) for k, v in pool.groupby("dataset").size().items()}
+    summary = yield_summary(pd.read_parquet(run.file("targets.parquet")), pd.read_parquet(run.file("logits.parquet")),
+                            pd.read_parquet(run.file("items.parquet")), pool_sizes, ycfg.yield_, ycfg.quality,
+                            slot_min=ycfg.steer.slot_min)
+    print(f"yield summary: {write_yield(run.path, summary)}")
+    for reason in summary["stop_reasons"]:
+        print(f"STOP: {reason}")
+    return 2 if summary["stop_reasons"] else 0
+
+
 def _shard_arg(text: str) -> tuple[int, int]:
     try:
         k, n = (int(x) for x in text.split("/"))
@@ -124,7 +166,7 @@ def _layers(text: str) -> list[int]:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m positional_probe")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", *STAGES, "generate-vllm"):
+    for name in ("run", *STAGES, "generate-vllm", "yield-check"):
         p = sub.add_parser(name)
         p.add_argument("config", type=Path)
         p.add_argument("--force", action="store_true", help="recompute stages that are already done")
@@ -161,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         SHARDABLE[args.stage][0](cfg, RunDir(cfg), shard=args.shard)
         return 0
 
-    if args.gpus > 1 and args.command not in SHARDABLE:
+    if args.gpus > 1 and args.command not in (*SHARDABLE, "yield-check"):
         print(f"error: stage '{args.command}' does not support --gpus > 1", file=sys.stderr)
         return 1
     overrides = _overrides(args)
@@ -180,6 +222,12 @@ def main(argv: list[str] | None = None) -> int:
               f"{cfg.generate.engine!r}; set generate.engine: vllm in the config or pass --engine vllm",
               file=sys.stderr)
         return 1
+    if args.command == "yield-check":
+        try:
+            return yield_check(cfg, args.config, overrides, args.gpus, args.force)
+        except (StaleRunError, ShardError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
     run = RunDir(cfg, force=args.force)
     if args.command == VLLM_STAGE:
         try:

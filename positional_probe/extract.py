@@ -21,6 +21,7 @@ from positional_probe.prompts import STUB
 from positional_probe.runs import RunDir, _gpu_name
 from positional_probe.shard import _write_parquet_atomic, merge_chunks, read_chunk_meta, shard_items, write_chunk
 from positional_probe.targets import compute_targets
+from positional_probe.yield_check import mask_test_labels
 
 POSITIONS = ("pre", "readout")
 STAGE = "extract"
@@ -208,7 +209,10 @@ def run_extract(cfg: Config, run: RunDir, shard: tuple[int, int] | None = None) 
 
 def _finish(cfg: Config, run: RunDir, logits: pd.DataFrame, items: pd.DataFrame) -> None:
     _write_parquet_atomic(logits, run.file("logits.parquet"))
-    compute_targets(logits, items, cfg.quality).to_parquet(run.file("targets.parquet"))
+    targets = compute_targets(logits, items, cfg.quality)
+    if cfg.data.sample == "yield":  # JudgeBench labels are never shown before the probe is fixed (spec 10)
+        targets = mask_test_labels(targets)
+    targets.to_parquet(run.file("targets.parquet"))
     run.mark_done(STAGE)
 
 

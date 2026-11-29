@@ -225,3 +225,15 @@ def test_run_extract_checks_layers_right_after_model_load(tmp_path, monkeypatch,
 def test_extract_is_registered_as_shardable():
     from positional_probe.cli import SHARDABLE
     assert SHARDABLE["extract"] == (run_extract, merge_extract)
+
+
+@pytest.mark.network
+def test_yield_mode_extract_masks_judgebench_labels(tmp_path):
+    cfg, run = _generated(tmp_path, "yield", **{"data.sample": "yield"})
+    run_extract(cfg, run)
+    t = pd.read_parquet(run.file("targets.parquet"))
+    test, pool = t[t.role == "test"], t[t.role == "pool"]
+    assert len(test) > 0 and len(pool) > 0
+    for col in ("y1", "y2", "slot", "consistent", "c", "c_gold", "p"):
+        assert test[col].isna().all(), col
+    assert pool.c.notna().all() and pool.y1.notna().all()
