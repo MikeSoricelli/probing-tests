@@ -68,7 +68,8 @@ def normalize_rewardbench(rows: list[dict], family: str, gen: np.random.Generato
 def normalize_mtbench(rows: list[dict], gen: np.random.Generator | None = None) -> pd.DataFrame:
     """MT-Bench human judgments, turn 1 only: one item per (question, unordered model pair).
 
-    Gold is the strict majority vote; tied vote counts or a `tie*` majority are dropped.
+    `tie*` votes are discarded first; gold is the model with the majority of the
+    remaining votes. Pairs with equal non-tie counts or no non-tie votes are dropped.
     X/Y is randomly assigned with `gen` (model-name order if gen is None).
     """
     pairs: dict[tuple, dict] = {}
@@ -80,19 +81,18 @@ def normalize_mtbench(rows: list[dict], gen: np.random.Generator | None = None) 
         conv = {a: r["conversation_a"], b: r["conversation_b"]}
         entry = pairs.setdefault((r["question_id"], first, second), {
             "question": conv[a][0]["content"], "answers": {},
-            "votes": {first: 0, second: 0, "tie": 0}})
+            "votes": {first: 0, second: 0}})
         for m in (a, b):
             entry["answers"][m] = conv[m][1]["content"]
         w = r["winner"]
-        entry["votes"]["tie" if w.startswith("tie") else (a if w == "model_a" else b)] += 1
+        if not w.startswith("tie"):
+            entry["votes"][a if w == "model_a" else b] += 1
     kept = []
     for (qid, first, second), e in pairs.items():
         v = e["votes"]
-        top = max(v.values())
-        winners = [k for k, n in v.items() if n == top]
-        if len(winners) != 1 or winners[0] == "tie":
+        if v[first] == v[second]:
             continue
-        kept.append((qid, first, second, e, winners[0]))
+        kept.append((qid, first, second, e, first if v[first] > v[second] else second))
     swap = (gen.integers(0, 2, size=len(kept)).astype(bool) if gen is not None
             else np.zeros(len(kept), dtype=bool))
     out = []

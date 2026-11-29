@@ -68,8 +68,20 @@ def test_mtbench_majority_and_ties():
     assert (r.response_x if r.gold == "X" else r.response_y) == "A resp"
     assert {r.response_x, r.response_y} == {"A resp", "B resp"}
     assert len(normalize_mtbench([_mt("model_a"), _mt("model_b")])) == 0
-    assert len(normalize_mtbench([_mt("tie"), _mt("tie"), _mt("model_a")])) == 0
+    assert len(normalize_mtbench([_mt("tie")])) == 0
     assert len(normalize_mtbench([_mt("model_a", turn=2)])) == 0
+
+
+def _gold_resp(df):
+    r = df.iloc[0]
+    return r.response_x if r.gold == "X" else r.response_y
+
+
+def test_mtbench_ties_discarded_before_majority():
+    df = normalize_mtbench([_mt("model_a"), _mt("model_a")] + [_mt("tie")] * 3)
+    assert len(df) == 1 and _gold_resp(df) == "A resp"
+    df = normalize_mtbench([_mt("tie"), _mt("tie"), _mt("model_a")])
+    assert len(df) == 1 and _gold_resp(df) == "A resp"
 
 
 def test_mtbench_unordered_pair_merges_votes():
