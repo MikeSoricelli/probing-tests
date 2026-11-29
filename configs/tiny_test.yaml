@@ -15,3 +15,11 @@ steer:
   alphas: [-1, 0, 1]
   n_random: 1
   selection_folds: [0]
+  selection_n: 4
+  reporting_pool_n: 4
+  slot_min: 1
+generate:
+  max_new_tokens: 16
+yield:
+  n_pool: 8
+  n_test: 4
