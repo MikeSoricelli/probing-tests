@@ -13,7 +13,7 @@ from .data import load_items
 from .extract import merge_extract, run_extract
 from .generate import merge_generate, prepare_generate, run_generate
 from .evaluate import run_evaluate
-from .generate_vllm import STAGE as VLLM_STAGE, merge_generate_vllm, run_generate_vllm
+from .generate_vllm import STAGE as VLLM_STAGE, check_vllm_quant, merge_generate_vllm, run_generate_vllm
 from .probe import run_train
 from .report import build_report
 from .runs import PrecisionMismatchError, RunDir, StaleRunError
@@ -117,22 +117,17 @@ def run_sharded(name: str, cfg: Config, run: RunDir, gpus: int, config_path: Pat
 
 def generate_vllm(cfg: Config, run: RunDir, gpus: int, config_path: Path, overrides: dict,
                   force: bool = False) -> bool:
-    """vLLM generation over `gpus` GPUs (one engine each); with 1 GPU the worker runs in-process.
+    """vLLM generation over `gpus` GPUs, one engine per worker subprocess (also with 1 GPU, so the engine's
+    GPU memory is freed before HF stages load the model in this process).
 
     Returns False if the generate stage was already done. Marks `generate` done via the merge.
     """
     if not force and run.stage_done("generate"):
         print("skip generate: already done")
         return False
+    check_vllm_quant(cfg)
     print(f"generate (vllm, {gpus} gpu{'s' if gpus != 1 else ''}): running")
-    if gpus > 1:
-        run_sharded(VLLM_STAGE, cfg, run, gpus, config_path, overrides, force=force)
-    else:
-        if force:
-            clear_chunks(run, VLLM_STAGE)
-        PREPARE[VLLM_STAGE](cfg, run)
-        SHARDABLE[VLLM_STAGE][0](cfg, run, shard=(0, 1))
-        SHARDABLE[VLLM_STAGE][1](cfg, run, 1)
+    run_sharded(VLLM_STAGE, cfg, run, gpus, config_path, overrides, force=force)
     invalidate_after(run, "generate")  # downstream stages were built on the old generations
     return True
 
@@ -252,6 +247,12 @@ def main(argv: list[str] | None = None) -> int:
               f"{cfg.generate.engine!r}; set generate.engine: vllm in the config or pass --engine vllm",
               file=sys.stderr)
         return 1
+    if cfg.generate.engine == "vllm":
+        try:
+            check_vllm_quant(cfg)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
     if args.command == "yield-check":
         try:
             return yield_check(cfg, args.config, overrides, args.gpus, args.force)

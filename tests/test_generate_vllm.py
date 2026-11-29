@@ -84,21 +84,62 @@ def test_generate_vllm_cli_launches_and_merges(tmp_path, monkeypatch):
     assert len(pd.read_parquet(run.file("generations.parquet"))) == 2
 
 
-def test_generate_vllm_single_gpu_in_process(tmp_path, monkeypatch):
+def test_generate_vllm_single_gpu_runs_in_a_subprocess(tmp_path, monkeypatch):
+    """With --gpus 1 the vLLM engine still runs in its own process, so later HF stages get a free GPU."""
     import positional_probe.cli as cli
+    import positional_probe.shard as shard
+    from types import SimpleNamespace
+
     cfg = load_config("configs/tiny_test.yaml", {"output_dir": str(tmp_path), "generate.engine": "vllm"})
     run = RunDir(cfg)
-    seen = []
+    cmds = []
 
-    def fake_worker(c, r, shard):
-        seen.append(shard)
-        write_chunk(r, STAGE, 0, 1, pd.DataFrame([{c_: None for c_ in GEN_COLUMNS}]),
-                    {"engine": "vllm", "config_hash": r.hash})
+    class FakePopen:
+        def __init__(self, cmd, env=None):
+            cmds.append(cmd)
+            write_chunk(run, STAGE, 0, 1, pd.DataFrame([{c_: None for c_ in GEN_COLUMNS}]),
+                        {"engine": "vllm", "config_hash": run.hash})
 
+        def wait(self):
+            return 0
+
+    def in_process(*a, **k):
+        raise AssertionError("the vLLM worker must not run in the launcher process")
+
+    monkeypatch.setattr(shard, "subprocess", SimpleNamespace(Popen=FakePopen))
     monkeypatch.setitem(cli.PREPARE, STAGE, lambda c, r: None)
-    monkeypatch.setitem(cli.SHARDABLE, STAGE, (fake_worker, merge_generate_vllm))
-    assert cli.generate_vllm(cfg, run, 1, "configs/tiny_test.yaml", {}) is True
-    assert seen == [(0, 1)] and run.stage_done("generate")
+    monkeypatch.setitem(cli.SHARDABLE, STAGE, (in_process, merge_generate_vllm))
+    assert cli.generate_vllm(cfg, run, 1, "configs/tiny_test.yaml", {"output_dir": str(tmp_path),
+                                                                     "generate.engine": "vllm"}) is True
+    assert len(cmds) == 1 and cmds[0][3:5] == ["_worker", STAGE] and cmds[0][-2:] == ["--shard", "0/1"]
+    assert run.stage_done("generate")
+
+
+def test_llm_kwargs_cap_context_length():
+    from types import SimpleNamespace as NS
+
+    from positional_probe.generate_vllm import CONTEXT_MARGIN, llm_kwargs
+    cfg = load_config("configs/tiny_test.yaml", {"model.max_prompt_tokens": 6144, "generate.max_new_tokens": 512})
+    kw = llm_kwargs(cfg, NS(max_position_embeddings=131072))
+    assert kw == {"model": cfg.model.name, "dtype": cfg.model.dtype, "max_model_len": 6144 + 512 + CONTEXT_MARGIN}
+    assert CONTEXT_MARGIN == 64
+    assert llm_kwargs(cfg, NS(max_position_embeddings=2048))["max_model_len"] == 2048
+    assert llm_kwargs(cfg, NS())["max_model_len"] == 6144 + 512 + 64
+
+
+def test_vllm_rejects_auto_quant(tmp_path, capsys):
+    from positional_probe.cli import main
+    from positional_probe.generate_vllm import check_vllm_quant
+
+    for quant in ("auto", "8bit"):
+        with pytest.raises(ValueError, match="quant none"):
+            check_vllm_quant(load_config("configs/tiny_test.yaml", {"model.quant": quant}))
+    check_vllm_quant(load_config("configs/tiny_test.yaml"))  # none is fine
+    for cmd in ("generate-vllm", "run", "yield-check"):
+        assert main([cmd, "configs/tiny_test.yaml", "--engine", "vllm", "--quant", "auto",
+                     "--output-dir", str(tmp_path)]) == 1
+        assert "quant none" in capsys.readouterr().err
+    assert not (tmp_path / "tiny_test" / "generations.parquet").exists()
 
 
 @pytest.mark.network

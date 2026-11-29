@@ -14,6 +14,22 @@ from positional_probe.runs import RunDir, _gpu_name
 from positional_probe.shard import _write_parquet_atomic, merge_chunks, read_chunk_meta, shard_items, write_chunk
 
 STAGE = "generate-vllm"  # chunk folder / worker stage name (the merged stage marker is still "generate")
+CONTEXT_MARGIN = 64  # tokens of slack on top of max_prompt_tokens + max_new_tokens
+
+
+def check_vllm_quant(cfg: Config) -> None:
+    """The vLLM path loads unquantized weights, so it needs quant none (auto could resolve differently in HF)."""
+    if cfg.model.quant != "none":
+        raise ValueError(f"the vLLM engine loads unquantized weights; model.quant={cfg.model.quant!r} is "
+                         "unsupported. Use quant none (--quant none) so HF extract loads the same weights")
+
+
+def llm_kwargs(cfg: Config, model_config) -> dict:
+    """vllm.LLM arguments. max_model_len covers the longest kept prompt plus the generation (plus a margin),
+    capped by the model's own limit, so vLLM does not reserve KV cache for the full native context."""
+    need = cfg.model.max_prompt_tokens + cfg.generate.max_new_tokens + CONTEXT_MARGIN
+    cap = model_max_len(model_config)
+    return {"model": cfg.model.name, "dtype": cfg.model.dtype, "max_model_len": need if cap is None else min(need, cap)}
 
 
 def vllm_requests(table: pd.DataFrame, cfg: Config, sampled_ids: set[str] | None = None,
@@ -46,10 +62,11 @@ def _completion_row(t, labels, comp, setting: str) -> dict:
             "written_verdict": parse_written_verdict(comp.text, labels[t.item_id])}
 
 
-def _run_engine(cfg: Config, tokenizer, keep: pd.DataFrame, chosen: set[str], seed: int, labels) -> list[dict]:
+def _run_engine(cfg: Config, tokenizer, keep: pd.DataFrame, chosen: set[str], seed: int, labels,
+                model_config) -> list[dict]:
     from vllm import LLM, SamplingParams  # deferred: only the engine path needs vllm
 
-    llm = LLM(cfg.model.name, dtype=cfg.model.dtype)
+    llm = LLM(**llm_kwargs(cfg, model_config))
     reqs = vllm_requests(keep, cfg, chosen, seed)
     ids = prompt_token_ids(tokenizer, [p for p, _ in reqs])
     outputs = llm.generate([{"prompt_token_ids": i} for i in ids], [SamplingParams(**kw) for _, kw in reqs])
@@ -72,11 +89,11 @@ def run_generate_vllm(cfg: Config, run: RunDir, shard: tuple[int, int]) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     k, n = shard
-    if cfg.model.quant not in ("none", "auto"):
-        raise ValueError(f"the vLLM path loads unquantized weights; model.quant={cfg.model.quant!r} is unsupported")
+    check_vllm_quant(cfg)
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.name)
     items = build_items(cfg, tokenizer)
-    max_len = model_max_len(AutoConfig.from_pretrained(cfg.model.name))
+    model_config = AutoConfig.from_pretrained(cfg.model.name)
+    max_len = model_max_len(model_config)
     table = prompt_table(cfg, run, tokenizer, max_len=max_len, items=items)
     labels = {r.item_id: (r.label_x, r.label_y) for r in items.itertuples()}
     keep = table[~table.too_long].reset_index(drop=True)
@@ -85,7 +102,7 @@ def run_generate_vllm(cfg: Config, run: RunDir, shard: tuple[int, int]) -> None:
     per_item = keep.groupby("item_id").n_prompt_tokens.max()
     mine = set(shard_items(per_item.index.tolist(), per_item.tolist(), n, k))
     keep = keep[keep.item_id.isin(mine)].reset_index(drop=True)
-    df = pd.DataFrame(_run_engine(cfg, tokenizer, keep, chosen, seed, labels), columns=GEN_COLUMNS)
+    df = pd.DataFrame(_run_engine(cfg, tokenizer, keep, chosen, seed, labels, model_config), columns=GEN_COLUMNS)
     meta = {"model": cfg.model.name, "quant": cfg.model.quant, "dtype": cfg.model.dtype, "engine": "vllm",
             "config_hash": run.hash, "gpu": _gpu_name()}
     write_chunk(run, STAGE, k, n, df, meta)
