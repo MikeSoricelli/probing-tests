@@ -21,11 +21,26 @@ def test_vllm_requests_params():
     reqs = vllm_requests(_table(), cfg, sampled_ids={"b"}, seed=7)
     assert [p for p, _ in reqs] == list("wxyz") + ["y", "z"]
     for _, kw in reqs[:4]:
-        assert kw["temperature"] == 0 and kw["stop"] == ["Final verdict"] and "n" not in kw
+        assert kw["temperature"] == 0 and "stop" not in kw and "n" not in kw
         assert kw["max_tokens"] == cfg.generate.max_new_tokens
     for _, kw in reqs[4:]:
         assert kw["n"] == 3 and kw["temperature"] == cfg.eval.sampled_temperature and kw["seed"] == 7
-        assert kw["stop"] == ["Final verdict"]
+        assert "stop" not in kw
+
+
+def test_completion_row_truncates_client_side():
+    from types import SimpleNamespace as NS
+
+    from positional_probe.generate_vllm import _completion_row
+    t = NS(item_id="a", run=1)
+    comp = NS(text="Some reasoning.\n\nFinal verdict: Response Fox", token_ids=[1] * 9, finish_reason="stop")
+    row = _completion_row(t, {"a": ("Fox", "Owl")}, comp, "unsteered")
+    assert row["text"] == "Some reasoning." and row["stop_reason"] == "final_verdict"
+    assert row["written_verdict"] == "Fox" and row["engine"] == "vllm" and row["n_gen_tokens"] == 9
+    assert row["hit_limit"] is False
+    cut = NS(text="rambling", token_ids=[1] * 4, finish_reason="length")
+    row = _completion_row(t, {"a": ("Fox", "Owl")}, cut, "unsteered")
+    assert row["hit_limit"] is True and row["stop_reason"] == "limit" and row["written_verdict"] is None
 
 
 def test_vllm_import_isolated():

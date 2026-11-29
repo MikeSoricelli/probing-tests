@@ -9,7 +9,7 @@ import pandas as pd
 from positional_probe.config import Config
 from positional_probe.generate import (
     GEN_COLUMNS, build_items, prompt_table, sampled_selection)
-from positional_probe.prompts import MARKER, parse_written_verdict, truncate_generation
+from positional_probe.prompts import parse_written_verdict, truncate_generation
 from positional_probe.runs import RunDir, _gpu_name
 from positional_probe.shard import _write_parquet_atomic, merge_chunks, read_chunk_meta, shard_items, write_chunk
 
@@ -24,7 +24,7 @@ def vllm_requests(table: pd.DataFrame, cfg: Config, sampled_ids: set[str] | None
     Prompt strings are used verbatim from `prompt_table`. Pure: no vllm needed.
     """
     sampled_ids = sampled_ids or set()
-    base = {"max_tokens": cfg.generate.max_new_tokens, "stop": [MARKER]}
+    base = {"max_tokens": cfg.generate.max_new_tokens}  # no stop strings: generate to EOS/limit like HF
     out = [(t.prompt, {"temperature": 0, **base}) for t in table.itertuples()]
     out += [(t.prompt, {"n": cfg.eval.sampled_k, "temperature": cfg.eval.sampled_temperature, "seed": seed, **base})
             for t in table.itertuples() if t.item_id in sampled_ids]
@@ -32,11 +32,9 @@ def vllm_requests(table: pd.DataFrame, cfg: Config, sampled_ids: set[str] | None
 
 
 def _completion_row(t, labels, comp, setting: str) -> dict:
-    """One output row from a vLLM completion (text, token_ids, finish_reason, stop_reason)."""
+    """One output row from a vLLM completion (text, token_ids, finish_reason), processed as the HF path does."""
     hit = comp.finish_reason == "length"
     text, reason = truncate_generation(comp.text, hit)
-    if comp.finish_reason == "stop" and comp.stop_reason == MARKER:
-        reason = "final_verdict"  # vLLM drops the stop string from the text
     return {"item_id": t.item_id, "run": t.run, "setting": setting, "engine": "vllm", "text": text,
             "n_gen_tokens": len(comp.token_ids), "stop_reason": reason, "hit_limit": hit,
             "written_verdict": parse_written_verdict(comp.text, labels[t.item_id])}
