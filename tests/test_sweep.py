@@ -223,6 +223,95 @@ def test_resume_skips_done_chunks(tmp_path):
     assert calls[3:] == [("selection", setting_id(s)), ("report_test", "hf-unsteered")]
 
 
+def test_upstream_change_invalidates_chunks(tmp_path):
+    from positional_probe.runs import RunDir
+
+    run = RunDir(_cfg(output_dir=str(tmp_path)))
+    run.file("probes/sweep.json").write_text(json.dumps({"final_C": 1.0}))
+    jobs = [("selection", ["a"], BASELINE), ("selection", ["a"], Setting("slot", 0, "fixed", 1, 1.0))]
+    calls = []
+
+    def compute(set_name, ids, setting):
+        calls.append(setting_id(setting))
+        return pd.DataFrame(_rows(setting, n=len(ids), set_=set_name), columns=RESULT_COLUMNS)
+
+    out_dir = run.path / "steering"
+    run_jobs(run, out_dir, jobs, compute)
+    run_jobs(run, out_dir, jobs, compute)
+    assert len(calls) == 2
+    run.file("probes/sweep.json").write_text(json.dumps({"final_C": 0.1}))  # train --force, same config hash
+    run_jobs(run, out_dir, jobs, compute)
+    assert len(calls) == 4
+
+
+def test_selection_and_reporting_folds_must_be_disjoint():
+    cfg = _cfg(**{"steer.selection_folds": [0, 1], "steer.reporting_folds": [1, 2]})
+    with pytest.raises(ValueError, match="disjoint"):
+        steering_sets(_pool_targets(5), pd.DataFrame({"item_id": ["jb"], "dropped": [False]}), cfg)
+
+
+def _report_shards(run, setting_ids, n=2):
+    from positional_probe.shard import write_chunk
+    meta = {"model": TINY, "quant": "none", "dtype": "float32", "engine": "hf", "config_hash": run.hash}
+    for k in range(n):
+        rows = [r for sid in setting_ids
+                for r in _rows(Setting("slot", 0, "fixed", 1, float(sid[-1])), n=1, set_="report_pool",
+                               prefix=f"k{k}-")]
+        write_chunk(run, "steer-report", k, n, pd.DataFrame(rows, columns=RESULT_COLUMNS), meta)
+
+
+def test_merge_report_refuses_settings_not_in_selection(tmp_path):
+    from positional_probe.runs import RunDir
+    from positional_probe.shard import ShardError
+    from positional_probe.sweep import merge_steer_report
+
+    cfg = _cfg(output_dir=str(tmp_path))
+    run = RunDir(cfg)
+    current = setting_id(Setting("slot", 0, "fixed", 1, 2.0))
+    run.file("steering/selected.json").write_text(json.dumps({
+        "settings": {"slot|0|fixed": {"layer": 1, "alpha": 2.0, "pc": 0.5, "setting_id": current},
+                     "slot|0|gated": None},
+        "sets": {"selection": 1, "report_pool": 2, "report_test": 0}}))
+    pd.DataFrame(columns=RESULT_COLUMNS).to_parquet(run.file("steering/results_select.parquet"))
+    _report_shards(run, ["a1"])  # shards from an older selection (alpha 1)
+    with pytest.raises(ShardError, match="selected.json"):
+        merge_steer_report(cfg, run, 2)
+    assert not run.stage_done("steer")
+    _report_shards(run, ["a2"])
+    merge_steer_report(cfg, run, 2)
+    assert run.stage_done("steer")
+
+
+def test_prepare_round_clears_shards_after_upstream_change(tmp_path):
+    from positional_probe.runs import RunDir
+    from positional_probe.sweep import prepare_steer_round
+
+    run = RunDir(_cfg(output_dir=str(tmp_path)))
+    run.file("probes/gate.json").write_text(json.dumps({"passed": True}))
+    prep = prepare_steer_round("steer-report")
+    prep(run.cfg, run)
+    chunk = run.file("shards/steer-report/shard_00-of-02.parquet")
+    chunk.write_text("x")
+    prep(run.cfg, run)
+    assert chunk.exists()  # nothing upstream changed
+    run.file("steering/selected.json").write_text("{}")  # a new selection: round-2 shards are stale
+    prep(run.cfg, run)
+    assert not chunk.exists()
+
+
+def test_selected_json_written_atomically(tmp_path, monkeypatch):
+    import positional_probe.sweep as sweep
+    from positional_probe.runs import RunDir
+
+    run = RunDir(_cfg(output_dir=str(tmp_path)))
+    target = run.file("steering/selected.json")
+    target.write_text('{"old": true}')
+    monkeypatch.setattr(sweep.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disconnected")))
+    with pytest.raises(OSError):
+        sweep._write_json_atomic(target, {"new": True})
+    assert json.loads(target.read_text()) == {"old": True} and list(target.parent.iterdir()) == [target]
+
+
 def test_chunk_write_is_atomic(tmp_path, monkeypatch):
     from positional_probe.shard import _write_parquet_atomic
 
@@ -452,6 +541,11 @@ def test_run_steer_end_to_end(tmp_path):
     assert chunk.stat().st_mtime_ns == chunk_mtime
     pd.testing.assert_frame_equal(pd.read_parquet(run.path / "steering" / "results.parquet"), res)
     assert (run.path / "steering" / "results.parquet").stat().st_mtime_ns >= mtime
+
+    sweep_path = run.path / "probes" / "sweep.json"  # as if train --force rewrote the probes (same config hash)
+    sweep_path.write_text(json.dumps({**json.loads(sweep_path.read_text()), "rerun": 1}))
+    run_steer(cfg, run)
+    assert chunk.stat().st_mtime_ns != chunk_mtime  # regenerated, not reused
 
 
 @pytest.mark.network

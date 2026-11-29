@@ -18,7 +18,7 @@ from .report import build_report
 from .runs import PrecisionMismatchError, RunDir, StaleRunError
 from .shard import ShardError, clear_chunks, launch_workers
 from .sweep import (REPORT_STAGE, SELECT_STAGE, clear_steer, merge_steer_report, merge_steer_select,
-                    run_steer, run_steer_report, run_steer_select)
+                    prepare_steer_round, run_steer, run_steer_report, run_steer_select)
 from .yield_check import yield_summary, write_yield
 
 
@@ -53,7 +53,9 @@ ROUNDS: dict[str, list[str]] = {"steer": [SELECT_STAGE, REPORT_STAGE]}
 FORCE_CLEAR: dict[str, Callable[[RunDir], None]] = {"steer": clear_steer}
 # Optional launcher-side step run once before workers start (e.g. writing shared inputs).
 PREPARE: dict[str, Callable[[Config, RunDir], None]] = {"generate": prepare_generate,
-                                                        VLLM_STAGE: prepare_generate}
+                                                        VLLM_STAGE: prepare_generate,
+                                                        SELECT_STAGE: prepare_steer_round(SELECT_STAGE),
+                                                        REPORT_STAGE: prepare_steer_round(REPORT_STAGE)}
 
 
 class StageOrderError(RuntimeError):

@@ -6,6 +6,7 @@ stands in for alpha = 0. Results are written per (set, setting) chunk, so an int
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -23,7 +24,7 @@ from .metrics import paired_bootstrap
 from .model import load_model
 from .prompts import STUB, parse_written_verdict, truncate_generation
 from .runs import RunDir, _gpu_name
-from .shard import _write_parquet_atomic, merge_chunks, shard_items, write_chunk
+from .shard import ShardError, _write_parquet_atomic, clear_chunks, merge_chunks, shard_items, write_chunk
 from .steer import steering_factories
 from .steer_dirs import DirectionBank, build_directions, item_directions, steer_layers  # noqa: F401 (re-export)
 from .targets import add_run_d
@@ -74,6 +75,10 @@ def steering_sets(pool_targets: pd.DataFrame, test_targets: pd.DataFrame, cfg: C
     def kept(t):
         return t[~t.dropped.astype(bool)] if "dropped" in t else t
 
+    overlap = sorted(set(cfg.steer.selection_folds) & set(cfg.steer.reporting_folds))
+    if overlap:
+        raise ValueError(f"steer.selection_folds {cfg.steer.selection_folds} and steer.reporting_folds "
+                         f"{cfg.steer.reporting_folds} share fold(s) {overlap}; selection and reporting must be disjoint")
     pool = kept(pool_targets).drop_duplicates("item_id")
     gen = rng(cfg, STEER_SETS)
 
@@ -98,31 +103,57 @@ def _typed(df: pd.DataFrame) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def _chunk_current(path: Path, run: RunDir) -> bool:
+# Upstream outputs a steering chunk depends on beyond the config: retraining with --force rewrites
+# them under the same config hash, so chunks built on the old ones must not be reused.
+UPSTREAM = ("probes/sweep.json", "probes/gate.json", "targets.parquet", "activations/index.parquet")
+
+
+def upstream_fingerprint(run: RunDir, extra: tuple[str, ...] = ()) -> str:
+    """sha256 over the bytes of the UPSTREAM files (plus `extra`); a missing file hashes as absent."""
+    h = hashlib.sha256()
+    for rel in (*UPSTREAM, *extra):
+        p = run.path / rel
+        h.update(rel.encode() + b"\0" + (p.read_bytes() if p.exists() else b"<absent>") + b"\0")
+    return h.hexdigest()[:16]
+
+
+def _write_json_atomic(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(doc, indent=2))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _sidecar_doc(run: RunDir, upstream: str) -> dict:
+    return {"config_hash": run.hash, "upstream": upstream}
+
+
+def _chunk_current(path: Path, run: RunDir, upstream: str) -> bool:
     side = path.with_suffix(".json")  # written after the parquet, so its presence means the chunk is whole
-    return path.exists() and side.exists() and json.loads(side.read_text()).get("config_hash") == run.hash
+    return path.exists() and side.exists() and json.loads(side.read_text()) == _sidecar_doc(run, upstream)
 
 
-def _write_setting_chunk(path: Path, df: pd.DataFrame, run: RunDir) -> None:
+def _write_setting_chunk(path: Path, df: pd.DataFrame, run: RunDir, upstream: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _write_parquet_atomic(df, path)
-    side = path.with_suffix(".json")
-    tmp = side.with_name(f"{side.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"config_hash": run.hash}))
-    os.replace(tmp, side)
+    _write_json_atomic(path.with_suffix(".json"), _sidecar_doc(run, upstream))
 
 
 def run_jobs(run: RunDir, out_dir: Path, jobs, compute) -> pd.DataFrame:
     """Results of `jobs` [(set, item ids, setting)], one chunk per (set, setting) under out_dir.
 
-    Chunks written under the current config hash are reused; others are recomputed with
-    compute(set, ids, setting) and written atomically.
+    Chunks written under the current config hash and upstream fingerprint are reused; others are
+    recomputed with compute(set, ids, setting) and written atomically.
     """
+    upstream = upstream_fingerprint(run)
     frames = []
     for set_name, ids, setting in jobs:
         path = out_dir / set_name / f"{setting_id(setting)}.parquet"
-        if not _chunk_current(path, run):
-            _write_setting_chunk(path, _typed(compute(set_name, list(ids), setting)), run)
+        if not _chunk_current(path, run, upstream):
+            _write_setting_chunk(path, _typed(compute(set_name, list(ids), setting)), run, upstream)
         frames.append(pd.read_parquet(path))
     if not frames:
         return _typed(pd.DataFrame(columns=RESULT_COLUMNS))
@@ -318,7 +349,7 @@ def _finish_select(cfg: Config, run: RunDir, ctx: _Context, results: pd.DataFram
     selected = select_settings(results, ctx.targets, ctx.items, cfg)
     doc = {"settings": {_selected_key(k): v for k, v in selected.items()}, "best_random": best_random(selected),
            "gate_passed": ctx.gate_passed, "sets": {k: len(v) for k, v in ctx.sets.items()}, **ctx.bank.summary()}
-    run.file("steering/selected.json").write_text(json.dumps(doc, indent=2))
+    _write_json_atomic(run.file("steering/selected.json"), doc)
 
 
 def _finish_report(run: RunDir, report: pd.DataFrame) -> None:
@@ -371,8 +402,36 @@ def merge_steer_select(cfg: Config, run: RunDir, n: int) -> None:
 
 
 def merge_steer_report(cfg: Config, run: RunDir, n: int) -> None:
-    """Launcher: merge round 2 with round 1 into steering/results.parquet and mark steer done."""
-    _finish_report(run, _typed(merge_chunks(run, REPORT_STAGE, n)))
+    """Launcher: merge round 2 with round 1 into steering/results.parquet and mark steer done.
+
+    Refuses when the round-2 settings differ from the current selection (shards from an older selection).
+    """
+    report = _typed(merge_chunks(run, REPORT_STAGE, n))
+    doc = json.loads(run.file("steering/selected.json").read_text())
+    want = {v["setting_id"] for v in doc["settings"].values() if v is not None}
+    if doc["sets"]["report_pool"] + doc["sets"]["report_test"] == 0:
+        want = set()  # no reporting items, so no reporting rows
+    got = set(report.setting_id)
+    if got != want:
+        raise ShardError(f"{REPORT_STAGE}: shard settings do not match selected.json: missing "
+                         f"{sorted(want - got)}, unexpected {sorted(got - want)}; re-run with --force")
+    _finish_report(run, report)
+
+
+def _stage_upstream(run: RunDir, stage: str) -> str:
+    # Round 2 also depends on the selection made from round 1.
+    return upstream_fingerprint(run, ("steering/selected.json",) if stage == REPORT_STAGE else ())
+
+
+def prepare_steer_round(stage: str):
+    """Launcher step before a round: drop that round's shard chunks if upstream outputs changed since."""
+    def prepare(cfg: Config, run: RunDir) -> None:
+        marker = run.path / "shards" / stage / "upstream.json"
+        current = {"config_hash": run.hash, "upstream": _stage_upstream(run, stage)}
+        if marker.exists() and json.loads(marker.read_text()) != current:
+            clear_chunks(run, stage)
+        _write_json_atomic(marker, current)
+    return prepare
 
 
 def clear_steer(run: RunDir) -> None:
