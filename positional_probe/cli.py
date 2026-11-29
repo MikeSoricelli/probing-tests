@@ -10,7 +10,6 @@ import pandas as pd
 
 from .config import Config, LayerSelectionError, check_layers, load_config
 from .data import load_items
-from .evaluate import run_evaluate
 from .extract import merge_extract, run_extract
 from .generate import merge_generate, prepare_generate, run_generate
 from .generate_vllm import STAGE as VLLM_STAGE, merge_generate_vllm, run_generate_vllm
@@ -18,8 +17,15 @@ from .probe import run_train
 from .report import build_report
 from .runs import PrecisionMismatchError, RunDir, StaleRunError
 from .shard import ShardError, clear_chunks, launch_workers
-from .sweep import run_steer
+from .sweep import (REPORT_STAGE, SELECT_STAGE, clear_steer, merge_steer_report, merge_steer_select,
+                    run_steer, run_steer_report, run_steer_select)
 from .yield_check import yield_summary, write_yield
+
+
+def run_evaluate(cfg: Config, run: RunDir) -> None:
+    from .evaluate import run_evaluate as _run  # imported lazily: the v1 evaluate module is rewritten later
+    _run(cfg, run)
+
 
 # The single stage registry; the notebook runs stages through it too.
 STAGES: dict[str, Callable[[Config, RunDir], None]] = {
@@ -31,13 +37,20 @@ STAGES: dict[str, Callable[[Config, RunDir], None]] = {
 
 
 # GPU stages that can run sharded: stage -> (run_fn(cfg, run, shard=(k, n)), merge_fn(cfg, run, n)).
-# Later tasks register steer/evaluate here.
+# A later task registers evaluate here.
 SHARDABLE: dict[str, tuple[Callable, Callable]] = {
     "generate": (run_generate, merge_generate),
     "extract": (run_extract, merge_extract),
     # vLLM generation: its own worker/chunk name so `_worker` can dispatch it; merge marks "generate" done.
     VLLM_STAGE: (run_generate_vllm, merge_generate_vllm),
+    # Steering's two worker rounds (see ROUNDS): the select merge runs the selection in the launcher.
+    SELECT_STAGE: (run_steer_select, merge_steer_select),
+    REPORT_STAGE: (run_steer_report, merge_steer_report),
 }
+# Stages that run sharded as several worker rounds, each followed by its merge in the launcher.
+ROUNDS: dict[str, list[str]] = {"steer": [SELECT_STAGE, REPORT_STAGE]}
+# Outputs a forced stage must not reuse (beyond its shard chunks).
+FORCE_CLEAR: dict[str, Callable[[RunDir], None]] = {"steer": clear_steer}
 # Optional launcher-side step run once before workers start (e.g. writing shared inputs).
 PREPARE: dict[str, Callable[[Config, RunDir], None]] = {"generate": prepare_generate,
                                                         VLLM_STAGE: prepare_generate}
@@ -64,6 +77,8 @@ def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False, gpus: in
             f"cannot run {name}: earlier stage '{missing}' is not done for this config "
             f"(hash {run.hash}) in {run.path}. Run '{missing}' first, or use the 'run' command.")
     print(f"{name}: running")
+    if force and name in FORCE_CLEAR:
+        FORCE_CLEAR[name](run)
     if gpus > 1:
         run_sharded(name, cfg, run, gpus, config_path, overrides or {}, force=force)
     else:
@@ -75,16 +90,17 @@ def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False, gpus: in
 def run_sharded(name: str, cfg: Config, run: RunDir, gpus: int, config_path: Path | None,
                 overrides: dict, force: bool = False) -> None:
     """Workers (one per GPU) write chunks; then the stage's merge writes outputs and marks it done."""
-    if name not in SHARDABLE:
+    if name not in SHARDABLE and name not in ROUNDS:
         raise ValueError(f"stage '{name}' does not support --gpus > 1")
     if config_path is None:
         raise ValueError("sharded runs need the config path so workers can load the resolved config")
-    if force:
-        clear_chunks(run, name)
-    if name in PREPARE:
-        PREPARE[name](cfg, run)
-    launch_workers(name, config_path, gpus, overrides)
-    SHARDABLE[name][1](cfg, run, gpus)
+    for stage in ROUNDS.get(name, [name]):
+        if force:
+            clear_chunks(run, stage)
+        if stage in PREPARE:
+            PREPARE[stage](cfg, run)
+        launch_workers(stage, config_path, gpus, overrides)
+        SHARDABLE[stage][1](cfg, run, gpus)
 
 
 def generate_vllm(cfg: Config, run: RunDir, gpus: int, config_path: Path, overrides: dict,
@@ -203,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         SHARDABLE[args.stage][0](cfg, RunDir(cfg), shard=args.shard)
         return 0
 
-    if args.gpus > 1 and args.command not in (*SHARDABLE, "yield-check"):
+    if args.gpus > 1 and args.command not in (*SHARDABLE, *ROUNDS, "yield-check"):
         print(f"error: stage '{args.command}' does not support --gpus > 1", file=sys.stderr)
         return 1
     overrides = _overrides(args)
