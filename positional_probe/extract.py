@@ -9,6 +9,7 @@ import torch
 
 from positional_probe.config import LABELS, Config, LayerSelectionError, check_layers, rng
 from positional_probe.data import load_items
+from positional_probe.generate import encode
 from positional_probe.model import load_model
 from positional_probe.prompts import (
     Rendered, assign_labels, build_label_pool, generation_prefix, label_candidates, render)
@@ -24,14 +25,6 @@ class BatchOut:
     logit_y: np.ndarray
     label_mass: np.ndarray
     acts: dict[str, np.ndarray]  # pos -> [B, n_layers, d_model] fp16
-
-
-def encode(tokenizer, text, **kw):
-    """Tokenize without doubling BOS: chat templates already put the BOS string in the text."""
-    first = text[0] if isinstance(text, (list, tuple)) else text
-    bos = getattr(tokenizer, "bos_token", None)
-    has_bos = bool(bos) and first.startswith(bos)
-    return tokenizer(text, add_special_tokens=not has_bos, **kw)
 
 
 def _end_token_index(offsets: torch.Tensor, mask: torch.Tensor, char_end: int) -> int:
