@@ -7,11 +7,12 @@ import pytest
 from positional_probe import cli
 from positional_probe.config import QualityCfg, YieldCfg
 from positional_probe.runs import RunDir
-from positional_probe.yield_check import mask_test_labels, yield_summary, write_yield
+from positional_probe.yield_check import mask_test_labels, write_yield, yield_markdown, yield_summary
 
 Q = QualityCfg()
 Y = YieldCfg()
-TEST_KEYS = {"label_mass", "drop_rate", "mean_reasoning_tokens", "hit_limit_rate"}
+TEST_KEYS = {"label_mass", "quality_drop_rate", "too_long_rate", "mean_reasoning_tokens", "hit_limit_rate",
+             "stop_final_verdict", "stop_limit", "stop_eos", "written_verdict_share", "written_agreement"}
 
 
 def _pairs(dataset, role, n, pos_primacy=0, pos_recency=0, drops=(), start=0):
@@ -36,7 +37,8 @@ def _pairs(dataset, role, n, pos_primacy=0, pos_recency=0, drops=(), start=0):
 
 def _logits(targets, mass=0.97, tokens=100, hit=False):
     rows = [{"item_id": i, "run": r, "setting": "unsteered", "label_mass": mass, "reasoning_tokens": tokens,
-             "hit_limit": hit} for i in targets.item_id for r in (1, 2)]
+             "hit_limit": hit, "stop_reason": "limit" if hit else "final_verdict", "written_verdict": "Fox",
+             "written_agrees": True} for i in targets.item_id for r in (1, 2)]
     return pd.DataFrame(rows)
 
 
@@ -135,7 +137,7 @@ def test_stop_on_budget_breach():
     test = _pairs("judgebench", "test", 50, drops=["label_mass"] * 6 + ["near_tie"] * 4)
     s = _summary([pool, test], {"rb-chat": 1000})
     assert "judgebench drop rate 0.12 > 0.05 (label_mass)" in s["stop_reasons"]
-    assert s["test_quality"]["drop_rate"] == pytest.approx(0.12)  # near_tie is not a quality drop
+    assert s["test_quality"]["quality_drop_rate"] == pytest.approx(0.12)  # near_tie is not a quality drop
 
 
 def test_stop_on_label_mass():
@@ -156,9 +158,38 @@ def test_per_source_metrics():
     t = pool.copy()
     lg = _logits(t, tokens=40, hit=True)
     s = yield_summary(t, lg, None, {"rb-chat": 10}, Y, Q)["per_source"]["rb-chat"]
-    assert s["drop_rate"] == 0.1 and s["mean_reasoning_tokens"] == 40 and s["hit_limit_rate"] == 1.0
+    assert s["quality_drop_rate"] == 0.1 and s["mean_reasoning_tokens"] == 40 and s["hit_limit_rate"] == 1.0
     assert s["primacy_share"] == 0.5 and s["positive_rate"] == pytest.approx(4 / 9)
     assert s["pc"] == pytest.approx(5 / 9) and s["label_mass"] == pytest.approx(0.97)
+
+
+def test_drop_rates_split_quality_and_too_long():
+    pool = _pairs("rb-chat", "pool", 20, drops=["label_mass", "tie", "too_long", "too_long", "near_tie"])
+    s = _summary([pool], {"rb-chat": 20})["per_source"]["rb-chat"]
+    assert s["quality_drop_rate"] == pytest.approx(2 / 20)  # the budget quantity: label_mass + tie
+    assert s["too_long_rate"] == pytest.approx(2 / 20)
+    assert "drop_rate" not in s
+
+
+def test_format_mix_and_written_agreement():
+    pool = _pairs("rb-chat", "pool", 5)
+    lg = _logits(pool)
+    lg["stop_reason"] = ["final_verdict"] * 6 + ["limit"] * 3 + ["eos"]
+    lg["written_verdict"] = ["Fox"] * 4 + [None] * 6
+    lg["written_agrees"] = pd.array([True, True, True, False] + [pd.NA] * 6, dtype="boolean")
+    too_long = pd.DataFrame([{"item_id": "rb-chat-0", "run": 1, "setting": "unsteered", "label_mass": None,
+                              "reasoning_tokens": None, "hit_limit": None, "stop_reason": None,
+                              "written_verdict": None, "written_agrees": pd.NA}])  # no generation: not counted
+    s = yield_summary(pool, pd.concat([lg, too_long], ignore_index=True), None, {"rb-chat": 5}, Y, Q)
+    m = s["per_source"]["rb-chat"]
+    assert m["stop_final_verdict"] == pytest.approx(0.6) and m["stop_limit"] == pytest.approx(0.3)
+    assert m["stop_eos"] == pytest.approx(0.1)
+    assert m["written_verdict_share"] == pytest.approx(0.4) and m["written_agreement"] == pytest.approx(0.75)
+    md = yield_markdown(s)
+    for col in ("quality_drop_rate", "too_long_rate", "stop_final_verdict", "stop_limit", "stop_eos",
+                "written_verdict_share", "written_agreement"):
+        assert col in md, col
+    assert "| rb-chat |" in md.split("## Format")[1]
 
 
 # ---- CLI wiring with the GPU stages stubbed ----

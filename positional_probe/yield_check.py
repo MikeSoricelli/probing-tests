@@ -8,12 +8,12 @@ import numpy as np
 import pandas as pd
 
 from positional_probe.config import QualityCfg, YieldCfg
-from positional_probe.targets import budget_breaches
+from positional_probe.targets import QUALITY_REASONS, budget_breaches
 
 # d1/d2 are signed per-order verdicts and abs_c is |reference margin|: with the labels they reveal PC.
 LABEL_COLUMNS = ("y1", "y2", "slot", "consistent", "c", "c_gold", "p", "d1", "d2", "abs_c")
 LABEL_DROPS = ("near_tie",)  # drop reasons decided by |c|, i.e. by the labels
-QUALITY_DROPS = ("label_mass", "tie", "too_long")  # near_tie is a design choice, not a quality failure
+STOP_REASONS = ("final_verdict", "limit", "eos")
 
 
 def mask_test_labels(targets: pd.DataFrame) -> pd.DataFrame:
@@ -42,13 +42,23 @@ def _mean(s: pd.Series) -> float:
     return float(s.astype(float).mean()) if len(s) else float("nan")
 
 
+def _rate(mask: pd.Series, n: int) -> float:
+    return float(mask.sum() / n) if n else float("nan")
+
+
 def _run_quality(sub_t: pd.DataFrame, sub_l: pd.DataFrame) -> dict:
+    """Quality and format metrics of one source. near_tie is a design choice, not a quality failure, and
+    too_long is reported apart from the budget quantity (label_mass + tie drops)."""
     n = len(sub_t)
-    quality_drops = sub_t["drop_reason"].isin(QUALITY_DROPS).sum()
+    gen = sub_l[sub_l["stop_reason"].notna()]  # runs that were generated (too_long rows were not)
+    stops = {f"stop_{r}": _rate(gen["stop_reason"] == r, len(gen)) for r in STOP_REASONS}
     return {"label_mass": _mean(sub_l["label_mass"]),
-            "drop_rate": float(quality_drops / n) if n else float("nan"),
+            "quality_drop_rate": _rate(sub_t["drop_reason"].isin(QUALITY_REASONS), n),
+            "too_long_rate": _rate(sub_t["drop_reason"] == "too_long", n),
             "mean_reasoning_tokens": _mean(sub_l["reasoning_tokens"]),
-            "hit_limit_rate": _mean(sub_l["hit_limit"])}
+            "hit_limit_rate": _mean(sub_l["hit_limit"]), **stops,
+            "written_verdict_share": _rate(gen["written_verdict"].notna(), len(gen)),
+            "written_agreement": _mean(gen["written_agrees"])}  # over runs with a written verdict
 
 
 def yield_summary(targets: pd.DataFrame, logits: pd.DataFrame, items: pd.DataFrame | None,
@@ -107,12 +117,20 @@ def _fmt(v) -> str:
 
 
 def yield_markdown(summary: dict) -> str:
-    cols = ["label_mass", "drop_rate", "pc", "positive_rate", "primacy_share", "mean_reasoning_tokens",
-            "hit_limit_rate"]
-    lines = ["# Yield check", "", "## Pool sources", "", "| source | pairs | " + " | ".join(cols) + " |",
-             "|---|---|" + "---|" * len(cols)]
+    cols = ["label_mass", "quality_drop_rate", "too_long_rate", "pc", "positive_rate", "primacy_share",
+            "mean_reasoning_tokens", "hit_limit_rate"]
+    fmt_cols = [f"stop_{r}" for r in STOP_REASONS] + ["written_verdict_share", "written_agreement"]
+    lines = ["# Yield check", "", "## Pool sources", "",
+             "quality_drop_rate (label_mass + tie) is the budget quantity; too_long is reported apart.", "",
+             "| source | pairs | " + " | ".join(cols) + " |", "|---|---|" + "---|" * len(cols)]
     for fam, m in summary["per_source"].items():
         lines.append(f"| {fam} | {m['n_pairs']} | " + " | ".join(_fmt(m[c]) for c in cols) + " |")
+    lines += ["", "## Format (unsteered runs that were generated)", "",
+              "stop_* are shares of why generation stopped; written_verdict_share is the share of runs with a "
+              "parseable written verdict, written_agreement its agreement with the readout argmax.", "",
+              "| source | " + " | ".join(fmt_cols) + " |", "|---|" + "---|" * len(fmt_cols)]
+    for fam, m in summary["per_source"].items():
+        lines.append(f"| {fam} | " + " | ".join(_fmt(m[c]) for c in fmt_cols) + " |")
     q = summary["test_quality"]
     lines += ["", "## JudgeBench quality (no labels)", "", "| metric | value |", "|---|---|"]
     lines += [f"| {k} | {_fmt(v)} |" for k, v in q.items()]

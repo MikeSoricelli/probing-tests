@@ -129,3 +129,11 @@ def test_report_sampled_check_without_samples(synthetic_run_dir):
     doc["sampled_check"]["rs"] = None
     path.write_text(json.dumps(doc))
     assert "not available" in build_report(synthetic_run_dir).read_text().split("## 3.")[1].split("## 4.")[0]
+
+
+def test_report_shows_judgebench_deltas_alongside_pool(synthetic_run_dir):
+    text = build_report(synthetic_run_dir).read_text()
+    steering = text.split("## 8. Steering")[1]
+    jb = steering.split("JudgeBench reporting set")[1]
+    row = next(l for l in jb.splitlines() if l.startswith("| slot\\|0\\|fixed"))  # md_table escapes the pipes
+    assert "0.300 [0.100, 0.500]" in row and "-0.100 [-0.200, 0.000]" in row  # report_test d PC, d positive

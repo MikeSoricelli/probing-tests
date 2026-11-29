@@ -384,6 +384,17 @@ def _steering(run: Path, cfg: dict, gate_passed: bool | None) -> str:
                          "exploratory": v.get("exploratory")})
         parts += [f"Success verdicts on the pool reporting set (best random control: seed {ver.get('best_random')}):",
                   md_table(pd.DataFrame(rows))]
+        jb = []
+        for key, v in ver["verdicts"].items():
+            rt = v.get("report_test")
+            if rt:
+                d, st, un = rt.get("delta_vs_unsteered") or {}, rt.get("steered") or {}, rt.get("unsteered") or {}
+                jb.append({"setting": key, "PC": st.get("pc"), "unsteered PC": un.get("pc"),
+                           "d PC": _boot(d.get("pc")), "d positive": _boot(d.get("positive")),
+                           "d accuracy": _boot(d.get("accuracy")), "n_pairs": st.get("n_pairs")})
+        if jb:
+            parts += ["JudgeBench reporting set, reported alongside (deltas vs `hf-unsteered`; not part of the "
+                      "success verdict):", md_table(pd.DataFrame(jb))]
     elif ver is None:
         parts.append(_unavailable("evaluate/verdicts.json"))
     return "\n\n".join(p for p in parts if p)
