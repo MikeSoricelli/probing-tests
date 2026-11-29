@@ -69,6 +69,9 @@ class RunDir:
             "config_hash": self.hash,
         }
         meta.update({k: model_meta[k] for k in ("n_layers", "d_model") if model_meta.get(k) is not None})
+        old = self.path / "metadata.json"
+        if old.exists() and "shards" in (prev := json.loads(old.read_text())):
+            meta["shards"] = prev["shards"]  # per-shard GPU record from merge_chunks survives a rewrite
         self.file("metadata.json").write_text(json.dumps(meta, indent=2))
 
     def _marker(self, stage: str) -> Path:

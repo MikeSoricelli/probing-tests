@@ -115,7 +115,7 @@ def test_run_steer_rejects_grid_without_nonzero_alpha(tmp_path):
 
 
 def test_chunk_write_is_atomic(tmp_path, monkeypatch):
-    from positional_probe.sweep import _write_parquet_atomic
+    from positional_probe.shard import _write_parquet_atomic
 
     target = tmp_path / "chunk.parquet"
     df = pd.DataFrame({"a": [1, 2]})

@@ -9,9 +9,11 @@ from pathlib import Path
 from .config import Config, LayerSelectionError, check_layers, load_config
 from .evaluate import run_evaluate
 from .extract import run_extract
+from .generate import merge_generate, run_generate
 from .probe import run_train
 from .report import build_report
 from .runs import PrecisionMismatchError, RunDir, StaleRunError
+from .shard import launch_workers
 from .sweep import run_steer
 
 # The single stage registry; the notebook runs stages through it too.
@@ -23,11 +25,19 @@ STAGES: dict[str, Callable[[Config, RunDir], None]] = {
 }
 
 
+# GPU stages that can run sharded: stage -> (run_fn(cfg, run, shard=(k, n)), merge_fn(cfg, run, n)).
+# Later tasks register extract/steer/evaluate here.
+SHARDABLE: dict[str, tuple[Callable, Callable]] = {
+    "generate": (run_generate, merge_generate),
+}
+
+
 class StageOrderError(RuntimeError):
     """A stage was requested while an earlier stage is not done for this config."""
 
 
-def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False) -> bool:
+def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False, gpus: int = 1,
+              config_path: Path | None = None, overrides: dict | None = None) -> bool:
     """Run one stage unless it is already done; refuse if an upstream stage is not current.
 
     Returns True if the stage ran, False if it was skipped. Shared by the CLI and the notebook.
@@ -43,9 +53,32 @@ def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False) -> bool:
             f"cannot run {name}: earlier stage '{missing}' is not done for this config "
             f"(hash {run.hash}) in {run.path}. Run '{missing}' first, or use the 'run' command.")
     print(f"{name}: running")
-    STAGES[name](cfg, run)
+    if gpus > 1:
+        run_sharded(name, cfg, run, gpus, config_path, overrides or {})
+    else:
+        STAGES[name](cfg, run)
     run.clear_done(order[order.index(name) + 1:])  # later stages were built on the old outputs
     return True
+
+
+def run_sharded(name: str, cfg: Config, run: RunDir, gpus: int, config_path: Path | None,
+                overrides: dict) -> None:
+    """Workers (one per GPU) write chunks; then the stage's merge writes outputs and marks it done."""
+    if name not in SHARDABLE:
+        raise ValueError(f"stage '{name}' does not support --gpus > 1")
+    if config_path is None:
+        raise ValueError("sharded runs need the config path so workers can load the resolved config")
+    launch_workers(name, config_path, gpus, overrides)
+    SHARDABLE[name][1](cfg, run, gpus)
+
+
+def _shard_arg(text: str) -> tuple[int, int]:
+    try:
+        k, n = (int(x) for x in text.split("/"))
+        assert 0 <= k < n
+    except (ValueError, AssertionError):
+        raise argparse.ArgumentTypeError(f"--shard expects k/n with 0 <= k < n, got {text!r}") from None
+    return k, n
 
 
 def _layers(text: str) -> list[int]:
@@ -67,6 +100,11 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--quant", help="override model.quant")
         p.add_argument("--layers", type=_layers, help="comma-separated layers to extract, probe and steer")
         p.add_argument("--output-dir", help="override output_dir (parent of the run folder)")
+        p.add_argument("--gpus", type=int, default=1, help="shard GPU stages over this many GPUs")
+    w = sub.add_parser("_worker")  # internal: one shard of a stage, launched by --gpus
+    w.add_argument("stage", choices=sorted(SHARDABLE))
+    w.add_argument("config", type=Path)
+    w.add_argument("--shard", type=_shard_arg, required=True)
     p = sub.add_parser("report", help="rebuild report.md and figures from a run folder (CPU only)")
     p.add_argument("run_dir", type=Path)
     return parser
@@ -84,6 +122,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"report: {build_report(args.run_dir)}")
         return 0
 
+    if args.command == "_worker":
+        cfg = load_config(args.config)  # the launcher's resolved config, overrides already applied
+        SHARDABLE[args.stage][0](cfg, RunDir(cfg), shard=args.shard)
+        return 0
+
     overrides = _overrides(args)
     cfg = load_config(args.config, overrides)
     if cfg.probe.layers is not None:
@@ -93,13 +136,15 @@ def main(argv: list[str] | None = None) -> int:
         except LayerSelectionError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
-        cfg = load_config(args.config, {**overrides, "probe.layers": layers})  # canonical form for the hash
+        overrides = {**overrides, "probe.layers": layers}  # canonical form for the hash
+        cfg = load_config(args.config, overrides)
     run = RunDir(cfg, force=args.force)
     stages = list(STAGES) if args.command == "run" else [args.command]
     stage = stages[0]
     try:
         for stage in stages:
-            run_stage(stage, cfg, run, force=args.force)
+            run_stage(stage, cfg, run, force=args.force, gpus=args.gpus,
+                      config_path=args.config, overrides=overrides)
     except StaleRunError as e:
         print(f"error: {e}", file=sys.stderr)  # the message names --force
         return 1

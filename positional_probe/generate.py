@@ -12,7 +12,8 @@ from positional_probe.model import load_model
 from positional_probe.prompts import (
     STUB, assign_labels, build_label_pool, generation_prefix, label_candidates, parse_written_verdict,
     render, truncate_generation)
-from positional_probe.runs import RunDir
+from positional_probe.runs import RunDir, _gpu_name
+from positional_probe.shard import _write_parquet_atomic, merge_chunks, read_chunk_meta, shard_items, write_chunk
 
 GEN_COLUMNS = ["item_id", "run", "setting", "engine", "text", "n_gen_tokens", "stop_reason", "hit_limit",
                "written_verdict"]
@@ -37,7 +38,7 @@ def prompt_table(cfg: Config, run: RunDir, tokenizer, max_len: int | None = None
     prefix = generation_prefix(tokenizer, fallback) + "Some reasoning." + STUB
     pool = build_label_pool(tokenizer, label_candidates(cfg), prefix)
     items = assign_labels(load_items(cfg), pool, rng(cfg, LABELS))
-    items.to_parquet(run.file("items.parquet"))
+    _write_parquet_atomic(items, run.file("items.parquet"))  # identical across shards; atomic replace
     rows = []
     for _, item in items.iterrows():
         for r in (1, 2):
@@ -101,10 +102,14 @@ def _rows(table: pd.DataFrame, labels: dict[str, tuple[str, str]], outs, setting
 
 
 def run_generate(cfg: Config, run: RunDir, shard: tuple[int, int] | None = None) -> None:
-    if shard is not None:
-        raise NotImplementedError("sharded generation is implemented in Task 5")
+    """Greedy generations for every kept prompt plus the sampled check.
+
+    With shard=(k, n) only shard k's items (both runs, and their sampled rows) are generated and written
+    as a chunk; the generate stage is marked done by `merge_generate`, not here.
+    """
     model, tokenizer, meta = load_model(cfg.model)
-    run.write_metadata(meta.as_dict())
+    if shard is None:
+        run.write_metadata(meta.as_dict())
     max_len = getattr(model.config, "max_position_embeddings", None)
     table = prompt_table(cfg, run, tokenizer, max_len=max_len)
     items = pd.read_parquet(run.file("items.parquet"))
@@ -112,18 +117,37 @@ def run_generate(cfg: Config, run: RunDir, shard: tuple[int, int] | None = None)
     keep = table[~table.too_long].reset_index(drop=True)
     g = cfg.generate
 
-    outs = generate_hf(model, tokenizer, keep.prompt.tolist(), g.max_new_tokens, g.batch_size)
-    rows = _rows(keep, labels, outs, "unsteered")
-
+    # The sampled selection is global (same on every shard); only afterwards is it filtered to the shard.
     gen = rng(cfg, SAMPLED)
     pool_ids = sorted(set(items[items.role == "pool"].item_id) & set(keep.item_id))
-    n = min(cfg.eval.sampled_n, len(pool_ids))
-    chosen = {pool_ids[i] for i in gen.choice(len(pool_ids), size=n, replace=False)}
+    n_chosen = min(cfg.eval.sampled_n, len(pool_ids))
+    chosen = {pool_ids[i] for i in gen.choice(len(pool_ids), size=n_chosen, replace=False)}
+    if shard is not None:
+        k, n = shard
+        per_item = keep.groupby("item_id").n_prompt_tokens.max()
+        mine = set(shard_items(per_item.index.tolist(), per_item.tolist(), n, k))
+        keep = keep[keep.item_id.isin(mine)].reset_index(drop=True)
+
+    outs = generate_hf(model, tokenizer, keep.prompt.tolist(), g.max_new_tokens, g.batch_size)
+    rows = _rows(keep, labels, outs, "unsteered")
     sub = keep[keep.item_id.isin(chosen)].reset_index(drop=True)
     for j in range(cfg.eval.sampled_k):
+        seed = int(gen.integers(2**31))
         outs = generate_hf(model, tokenizer, sub.prompt.tolist(), g.max_new_tokens, g.batch_size,
-                           do_sample=True, temperature=cfg.eval.sampled_temperature,
-                           seed=int(gen.integers(2**31)))
+                           do_sample=True, temperature=cfg.eval.sampled_temperature, seed=seed)
         rows += _rows(sub, labels, outs, f"sampled-{j}")
-    pd.DataFrame(rows, columns=GEN_COLUMNS).to_parquet(run.file("generations.parquet"))
+    df = pd.DataFrame(rows, columns=GEN_COLUMNS)
+    if shard is None:
+        df.to_parquet(run.file("generations.parquet"))
+        run.mark_done("generate")
+    else:
+        write_chunk(run, "generate", k, n, df, {**meta.as_dict(), "engine": "hf", "config_hash": run.hash,
+                                                "gpu": _gpu_name()})
+
+
+def merge_generate(cfg: Config, run: RunDir, n: int) -> None:
+    """Merge the n generate chunks (metadata-checked) into generations.parquet and mark the stage done."""
+    df = merge_chunks(run, "generate", n)
+    run.write_metadata(read_chunk_meta(run, "generate", 0, n))
+    _write_parquet_atomic(df[GEN_COLUMNS], run.file("generations.parquet"))
     run.mark_done("generate")

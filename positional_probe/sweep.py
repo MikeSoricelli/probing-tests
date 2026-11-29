@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 from pathlib import Path
 from typing import NamedTuple
@@ -19,6 +18,7 @@ from .model import load_model
 from .probe import _load_layer, _n_layers, available_layers, primary_layer
 from .prompts import render
 from .runs import RunDir
+from .shard import _write_parquet_atomic
 from .steer import (PrefixCache, delta_vector, mean_diff_direction, projection_std, random_directions,
                     ridge_direction)
 from .targets import compute_targets
@@ -134,16 +134,6 @@ def _steer_fold(cfg, run, model, tokenizer, items_by_id, dataset, t, k, resolved
             recs.append({**base, "direction": direction, "seed": seed, "mode": mode, "layer": layer,
                          "alpha": alpha, "logit_x": lx, "logit_y": ly, "label_mass": mass})
     return pd.DataFrame(recs, columns=RESULT_COLUMNS)
-
-
-def _write_parquet_atomic(df: pd.DataFrame, path: Path) -> None:
-    """Write via a temp file and rename, so an interrupted write never leaves a chunk that resume trusts."""
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        df.to_parquet(tmp)
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 def run_steer(cfg: Config, run: RunDir) -> None:
