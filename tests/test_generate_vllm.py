@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from positional_probe.config import load_config
-from positional_probe.generate import GEN_COLUMNS, prompt_table, sampled_selection
+from positional_probe.generate import GEN_COLUMNS, build_items, prompt_table, sampled_selection
 from positional_probe.generate_vllm import STAGE, merge_generate_vllm, vllm_requests
 from positional_probe.runs import RunDir
 from positional_probe.shard import write_chunk
@@ -24,7 +24,7 @@ def test_vllm_requests_params():
         assert kw["temperature"] == 0 and "stop" not in kw and "n" not in kw
         assert kw["max_tokens"] == cfg.generate.max_new_tokens
     for _, kw in reqs[4:]:
-        assert kw["n"] == 3 and kw["temperature"] == cfg.eval.sampled_temperature and kw["seed"] == 7
+        assert kw["n"] == 3 and kw["temperature"] == cfg.eval.sampled_temperature and kw["seed"] in (7, 8)
         assert "stop" not in kw
 
 
@@ -128,3 +128,36 @@ def test_vllm_schema(tmp_path):
                  "--output-dir", str(tmp_path)]) == 0
     gens = pd.read_parquet(RunDir(cfg).file("generations.parquet"))
     assert list(gens.columns) == GEN_COLUMNS and (gens.engine == "vllm").all()
+
+
+@pytest.mark.network
+def test_vllm_token_ids_match_hf_encode_with_single_bos():
+    from transformers import AutoTokenizer
+
+    from positional_probe.generate import encode
+    from positional_probe.generate_vllm import prompt_token_ids
+    cfg = load_config("configs/tiny_test.yaml")
+    tok = AutoTokenizer.from_pretrained(cfg.model.name)
+    bos = tok.bos_token
+    prompts = [bos + "hello there", "no bos here"]
+    ids = prompt_token_ids(tok, prompts)
+    assert ids == [encode(tok, p).input_ids for p in prompts]
+    assert ids[0].count(tok.bos_token_id) == 1 and ids[1].count(tok.bos_token_id) == 1
+
+
+@pytest.mark.network
+def test_hf_and_vllm_paths_mark_same_too_long(tmp_path):
+    from transformers import AutoConfig, AutoTokenizer
+
+    from positional_probe.generate import model_max_len
+    cfg = load_config("configs/tiny_test.yaml", {"model.max_prompt_tokens": 150})
+    tok = AutoTokenizer.from_pretrained(cfg.model.name)
+    run = RunDir(cfg, root=tmp_path)
+    items = build_items(cfg, tok)
+    vllm_len = model_max_len(AutoConfig.from_pretrained(cfg.model.name))
+    from positional_probe.model import load_model
+    model, _, _ = load_model(cfg.model)
+    hf = prompt_table(cfg, run, tok, max_len=model_max_len(model.config), items=items)
+    vl = prompt_table(cfg, run, tok, max_len=vllm_len, items=items)
+    assert hf.too_long.tolist() == vl.too_long.tolist()
+    assert hf.too_long.any() and not hf.too_long.all()

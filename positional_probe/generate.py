@@ -41,6 +41,11 @@ def prepare_generate(cfg: Config, run: RunDir) -> None:
                           run.file("items.parquet"))
 
 
+def model_max_len(model_config) -> int | None:
+    """The prompt-length cap the model imposes (shared by the HF and vLLM paths so too_long cannot drift)."""
+    return getattr(model_config, "max_position_embeddings", None)
+
+
 def prompt_table(cfg: Config, run: RunDir, tokenizer, max_len: int | None = None,
                  items: pd.DataFrame | None = None) -> pd.DataFrame:
     """Items with labels (written to items.parquet unless `items` is passed) rendered for both runs.
@@ -137,7 +142,7 @@ def run_generate(cfg: Config, run: RunDir, shard: tuple[int, int] | None = None)
     model, tokenizer, meta = load_model(cfg.model)
     if shard is None:
         run.write_metadata(meta.as_dict())
-    max_len = getattr(model.config, "max_position_embeddings", None)
+    max_len = model_max_len(model.config)
     if shard is None:
         table = prompt_table(cfg, run, tokenizer, max_len=max_len)
         items = pd.read_parquet(run.file("items.parquet"))
