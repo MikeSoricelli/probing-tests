@@ -6,8 +6,6 @@ model:
   chat_template_fallback: true
 data:
   limit: 12
-prompt:
-  min_label_mass: 0.0
 probe:
   n_splits: 2
   n_boot: 50
