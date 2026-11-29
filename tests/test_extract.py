@@ -237,3 +237,22 @@ def test_yield_mode_extract_masks_judgebench_labels(tmp_path):
     for col in ("y1", "y2", "slot", "consistent", "c", "c_gold", "p"):
         assert test[col].isna().all(), col
     assert pool.c.notna().all() and pool.y1.notna().all()
+
+
+@pytest.mark.network
+def test_steered_readout_batches_match_per_prompt_runs(tiny):
+    from positional_probe.steer import steering_factories
+    model, tok, _ = tiny
+    prompts = [render_fixture(tok, "x " * k).text for k in (1, 25, 7, 60, 3)]
+    conts = [" r" * k + STUB for k in (4, 0, 9, 2, 6)]
+    pairs = [_pair(tok)] * len(prompts)
+    deltas = torch.randn(len(prompts), model.config.hidden_size, generator=torch.Generator().manual_seed(0)) * 5
+    _, read_f = steering_factories(model, 1, deltas)
+    batched = extract_batch(model, tok, prompts, conts, pairs, [1], hook_factory=read_f, batch_size=2)
+    plain = extract_batch(model, tok, prompts, conts, pairs, [1], batch_size=2)
+    assert not np.allclose(batched.logit_x, plain.logit_x)
+    for i in range(len(prompts)):
+        _, one_f = steering_factories(model, 1, deltas[i:i + 1])
+        alone = extract_batch(model, tok, prompts[i:i + 1], conts[i:i + 1], pairs[:1], [1], hook_factory=one_f)
+        np.testing.assert_allclose(batched.logit_x[i], alone.logit_x[0], atol=1e-4)
+        np.testing.assert_allclose(batched.logit_y[i], alone.logit_y[0], atol=1e-4)

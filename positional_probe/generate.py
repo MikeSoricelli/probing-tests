@@ -99,7 +99,8 @@ def generate_hf(model, tokenizer, prompts: list[str], max_new_tokens: int, batch
         enc = encode(tokenizer, [prompts[i] for i in idx], return_tensors="pt", padding=True).to(model.device)
         hook = hook_factory(list(idx)) if hook_factory is not None else None
         with hook if hook is not None else contextlib.nullcontext():
-            out = model.generate(**enc, max_new_tokens=max_new_tokens, pad_token_id=pad_id, **sampling)
+            out = model.generate(**enc, max_new_tokens=max_new_tokens, pad_token_id=pad_id, use_cache=True,
+                                     **sampling)
         gen = out[:, enc["input_ids"].shape[1]:].cpu()
         for row, i in zip(gen, idx):
             ids = row.tolist()

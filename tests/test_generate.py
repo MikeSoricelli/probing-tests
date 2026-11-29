@@ -80,3 +80,71 @@ def test_too_long_not_generated(tmp_path, tiny):
     assert table.too_long.any()
     long_keys = set(map(tuple, table[table.too_long][["item_id", "run"]].values))
     assert not long_keys & set(map(tuple, gens[["item_id", "run"]].values))
+
+
+# ---------------------------------------------------------------- steered batches (Task 15 carry-overs)
+
+def _distinct_deltas(model, n, scale=40.0):
+    import torch
+    g = torch.Generator().manual_seed(0)
+    return torch.randn(n, model.config.hidden_size, generator=g) * scale
+
+
+@pytest.mark.network
+def test_steered_batches_match_per_prompt_runs(tiny):
+    from conftest import render_fixture
+
+    from positional_probe.steer import steering_factories
+    model, tok, _ = tiny
+    prompts = [render_fixture(tok, "x " * k).text for k in (1, 25, 7, 60, 3)]
+    deltas = _distinct_deltas(model, len(prompts))
+    gen_f, _ = steering_factories(model, 1, deltas)
+    batched = generate_hf(model, tok, prompts, max_new_tokens=8, batch_size=2, hook_factory=gen_f)
+    for i, p in enumerate(prompts):
+        one_f, _ = steering_factories(model, 1, deltas[i:i + 1])
+        assert batched[i][0] == generate_hf(model, tok, [p], max_new_tokens=8, batch_size=1, hook_factory=one_f)[0][0]
+    assert batched != generate_hf(model, tok, prompts, max_new_tokens=8, batch_size=2)
+
+
+@pytest.mark.network
+def test_decode_steps_inside_generate_are_steered(tiny):
+    import contextlib
+
+    import torch
+
+    from positional_probe.model import get_layers
+    from positional_probe.steer import steer_hook
+    model, tok, _ = tiny
+    prompts = ["short", "a longer prompt " * 5, "mid prompt here"]
+    deltas = _distinct_deltas(model, 3, 5.0)
+    seen = []  # (batch idx, unsteered output, steered output) per forward pass
+
+    def _out(out):
+        return (out[0] if isinstance(out, tuple) else out).detach().clone()
+
+    @contextlib.contextmanager
+    def factory(idx):
+        layer, rec = get_layers(model)[1], {}
+
+        def before(_m, _i, out):  # registered before the steer hook: sees the unsteered output
+            rec["pre"] = _out(out)
+
+        def after(_m, _i, out):   # registered after it: sees the steered output
+            seen.append((idx, rec["pre"], _out(out)))
+
+        h1 = layer.register_forward_hook(before)
+        try:
+            with steer_hook(model, 1, deltas[idx], None):
+                h2 = layer.register_forward_hook(after)
+                try:
+                    yield
+                finally:
+                    h2.remove()
+        finally:
+            h1.remove()
+
+    generate_hf(model, tok, prompts, max_new_tokens=5, batch_size=2, hook_factory=factory)
+    decode = [(idx, pre, post) for idx, pre, post in seen if pre.shape[1] == 1]
+    assert len(decode) >= 2 * 4  # each of the two batches has max_new_tokens - 1 decode steps
+    for idx, pre, post in decode:
+        torch.testing.assert_close(post[:, 0] - pre[:, 0], deltas[idx], atol=1e-4, rtol=1e-4)

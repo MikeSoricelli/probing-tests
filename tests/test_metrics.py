@@ -72,3 +72,23 @@ def test_gold_accuracy():
 def test_missing_label_raises(fn, bad):
     with pytest.raises(ValueError, match="missing"):
         fn(np.array([0.1, 0.2, 0.3]), pd.array([True, False, bad], dtype=object))
+
+
+# ---------------------------------------------------------------- paired bootstrap over pairs
+
+def test_paired_bootstrap_resamples_the_same_pairs_in_both_arms():
+    from positional_probe.metrics import paired_bootstrap
+    gen = np.random.default_rng(0)
+    a = gen.random((30, 2))
+    res = paired_bootstrap(np.mean, a, a.copy(), 100, np.random.default_rng(1))
+    assert res == BootResult(0.0, 0.0, 0.0, 100)  # independent draws per arm would not give exactly 0
+    shifted = paired_bootstrap(np.mean, a + 0.25, a, 100, np.random.default_rng(1))
+    assert shifted.mean == pytest.approx(0.25) and shifted.lo == pytest.approx(0.25)
+
+
+def test_paired_bootstrap_checks_lengths_and_skips_nan():
+    from positional_probe.metrics import paired_bootstrap
+    with pytest.raises(ValueError, match="pairs"):
+        paired_bootstrap(np.mean, np.zeros(3), np.zeros(4), 10, np.random.default_rng(0))
+    empty = paired_bootstrap(np.mean, np.zeros(0), np.zeros(0), 10, np.random.default_rng(0))
+    assert empty.n_valid == 0 and np.isnan(empty.lo)

@@ -50,6 +50,28 @@ def group_bootstrap_diff(metric: Callable, pred_a, pred_b, y, groups, n_boot: in
     return BootResult(float(np.mean(diffs)), float(lo), float(hi), len(diffs))
 
 
+def paired_bootstrap(metric: Callable, rows_a, rows_b, n_boot: int, gen) -> BootResult:
+    """Bootstrap of metric(rows_a) - metric(rows_b) over pairs (axis 0); both arms use the same draws.
+
+    rows_a[i] and rows_b[i] belong to the same pair (e.g. per-run correctness steered vs unsteered).
+    NaN resamples are skipped; with no pairs every field is NaN and n_valid is 0.
+    """
+    rows_a, rows_b = np.asarray(rows_a), np.asarray(rows_b)
+    if len(rows_a) != len(rows_b):
+        raise ValueError(f"paired_bootstrap needs the same pairs in both arms, got {len(rows_a)} and {len(rows_b)}")
+    n = len(rows_a)
+    diffs = []
+    for _ in range(n_boot if n else 0):
+        idx = gen.integers(0, n, size=n)
+        diff = metric(rows_a[idx]) - metric(rows_b[idx])
+        if not np.isnan(diff):
+            diffs.append(diff)
+    if not diffs:
+        return BootResult(float("nan"), float("nan"), float("nan"), 0)
+    lo, hi = np.percentile(diffs, [2.5, 97.5])
+    return BootResult(float(np.mean(diffs)), float(lo), float(hi), len(diffs))
+
+
 def position_consistency(d1, d2) -> float:
     """Fraction of pairs where the same response wins in both orders (d1, d2 of opposite sign)."""
     return float(np.mean(np.sign(d1) * np.sign(d2) < 0))
