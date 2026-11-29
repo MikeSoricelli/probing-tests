@@ -56,6 +56,16 @@ PREPARE: dict[str, Callable[[Config, RunDir], None]] = {"generate": prepare_gene
                                                         REPORT_STAGE: prepare_steer_round(REPORT_STAGE)}
 
 
+def invalidate_after(run: RunDir, name: str) -> None:
+    """A stage reran: drop the done-markers and shard chunks of every later stage (built on its old outputs)."""
+    later = list(STAGES)[list(STAGES).index(name) + 1:]
+    run.clear_done(later)
+    for stage in later:
+        for chunked in ROUNDS.get(stage, [stage]):
+            if chunked in SHARDABLE:
+                clear_chunks(run, chunked)
+
+
 class StageOrderError(RuntimeError):
     """A stage was requested while an earlier stage is not done for this config."""
 
@@ -85,7 +95,7 @@ def run_stage(name: str, cfg: Config, run: RunDir, force: bool = False, gpus: in
         run_sharded(name, cfg, run, gpus, config_path, overrides or {}, force=force)
     else:  # train and evaluate always run in-process (CPU / one GPU)
         STAGES[name](cfg, run)
-    run.clear_done(order[order.index(name) + 1:])  # later stages were built on the old outputs
+    invalidate_after(run, name)  # later stages were built on the old outputs
     return True
 
 
@@ -123,7 +133,7 @@ def generate_vllm(cfg: Config, run: RunDir, gpus: int, config_path: Path, overri
         PREPARE[VLLM_STAGE](cfg, run)
         SHARDABLE[VLLM_STAGE][0](cfg, run, shard=(0, 1))
         SHARDABLE[VLLM_STAGE][1](cfg, run, 1)
-    run.clear_done(list(STAGES)[1:])  # everything after generate  # downstream stages were built on the old generations
+    invalidate_after(run, "generate")  # downstream stages were built on the old generations
     return True
 
 
@@ -142,7 +152,7 @@ def yield_check(cfg: Config, config_path: Path, overrides: dict, gpus: int, forc
             run_sharded("generate", ycfg, run, gpus, config_path, overrides, force=force)
         else:
             run_generate(ycfg, run)
-        run.clear_done(list(STAGES)[1:])  # everything after generate
+        invalidate_after(run, "generate")
     else:
         print("skip generate: already done")
     if not run.stage_done("extract") or force:

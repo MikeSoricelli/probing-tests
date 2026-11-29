@@ -235,3 +235,85 @@ def test_worker_cli_writes_chunk_without_marking_done(tmp_path):
     assert p.exists() and p.with_suffix(".json").exists() and _chunk_done(run, "generate", 0, 2)
     assert not run.stage_done("generate")
     assert not (run.path / "items.parquet").exists()  # workers leave items.parquet to the launcher
+
+
+def _extract_inputs(run, text="a"):
+    pd.DataFrame({"item_id": ["i0"], "label_x": ["Fox"]}).to_parquet(run.file("items.parquet"))
+    pd.DataFrame({"item_id": ["i0"], "text": [text]}).to_parquet(run.file("generations.parquet"))
+
+
+def test_extract_chunk_stale_after_generations_change(run):
+    from positional_probe.shard import _chunk_done
+
+    _extract_inputs(run)
+    for k in (0, 1):
+        write_chunk(run, "extract", k, 2, pd.DataFrame({"item_id": [f"i{k}"]}), {**META, "config_hash": run.hash})
+    assert _chunk_done(run, "extract", 0, 2)
+    _extract_inputs(run, text="regenerated")  # generate --force rewrote generations under the same config
+    assert not _chunk_done(run, "extract", 0, 2)
+    with pytest.raises(ShardError, match="generations"):
+        merge_chunks(run, "extract", 2)
+
+
+def test_rerun_clears_chunks_of_later_shardable_stages(run, monkeypatch):
+    import positional_probe.cli as cli
+
+    for stage in ("extract", "steer-select", "steer-report"):
+        write_chunk(run, stage, 0, 2, pd.DataFrame({"item_id": ["i0"]}), {**META, "config_hash": run.hash})
+    monkeypatch.setitem(cli.STAGES, "generate", lambda cfg, r: None)
+    cli.run_stage("generate", run.cfg, run, force=True)
+    for stage in ("extract", "steer-select", "steer-report"):
+        assert not chunk_path(run, stage, 0, 2).exists(), stage
+
+
+def test_launch_maps_shards_onto_visible_devices(run, monkeypatch, tmp_path):
+    import positional_probe.shard as shard
+
+    envs = []
+
+    class FakePopen:
+        def __init__(self, cmd, env=None):
+            envs.append(env["CUDA_VISIBLE_DEVICES"])
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(shard.subprocess, "Popen", FakePopen)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,5")
+    launch_workers("generate", "configs/tiny_test.yaml", 2, {"output_dir": str(tmp_path)})
+    assert envs == ["3", "5"]
+
+
+@pytest.mark.network
+def test_force_regenerate_then_sharded_extract_recomputes(tmp_path, monkeypatch):
+    import positional_probe.cli as cli
+    import positional_probe.shard as shard
+
+    calls = []
+
+    class InProcessPopen:  # runs each worker command in this process, so launch_workers' resume logic is real
+        def __init__(self, cmd, env=None):
+            calls.append((cmd[4], cmd[-1]))
+            self.rc = cli.main(cmd[3:])
+
+        def wait(self):
+            return self.rc
+
+    from types import SimpleNamespace  # only the launcher's Popen: git and others keep the real module
+    monkeypatch.setattr(shard, "subprocess", SimpleNamespace(Popen=InProcessPopen))
+    path, ov = "configs/tiny_test.yaml", {"output_dir": str(tmp_path)}
+    cfg = load_config(path, ov)
+    run = RunDir(cfg)
+    for name in ("generate", "extract"):
+        cli.run_stage(name, cfg, run, gpus=2, config_path=path, overrides=ov)
+    first = pd.read_parquet(run.file("logits.parquet"))
+    assert (first.reasoning_tokens.dropna() > 0).any()
+
+    calls.clear()
+    cli.run_stage("generate", cfg, run, force=True, gpus=2, config_path=path, overrides=ov)
+    gens = pd.read_parquet(run.file("generations.parquet"))
+    gens.assign(text="").to_parquet(run.file("generations.parquet"))  # the new generations differ
+    cli.run_stage("extract", cfg, run, gpus=2, config_path=path, overrides=ov)
+    assert ("extract", "0/2") in calls and ("extract", "1/2") in calls
+    again = pd.read_parquet(run.file("logits.parquet"))
+    assert (again.reasoning_tokens.dropna() == 0).all()  # built from the regenerated (empty) texts
