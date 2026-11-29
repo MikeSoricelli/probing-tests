@@ -1,11 +1,22 @@
+import contextlib
+
 import numpy as np
 import pandas as pd
 import pytest
+import torch
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
+from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 
-from positional_probe.steer import (InsufficientSlotData, all_runs_slot_direction, bias_sidedness,
+from conftest import render_fixture
+
+from positional_probe.config import load_config
+from positional_probe.extract import extract_batch
+from positional_probe.generate import generate_hf
+from positional_probe.model import get_layers, load_model
+from positional_probe.prompts import STUB
+from positional_probe.steer import (steer_hook, steering_factories, InsufficientSlotData, all_runs_slot_direction, bias_sidedness,
                                     delta_vector, direction_cosines, fit_slot_probe, logistic_direction,
                                     projection_std, push_sign, random_directions, slot_contrast)
 
@@ -119,3 +130,126 @@ def test_direction_cosines():
     c = direction_cosines(dirs)
     assert set(c) == {"a|b", "a|c", "b|c"}
     assert np.isclose(c["a|b"], 0) and np.isclose(c["a|c"], np.sqrt(0.5))
+
+
+def test_label_and_sign_validation():
+    bad = pd.Series(["primacy", "first"])
+    with pytest.raises(ValueError, match="first"):
+        bias_sidedness(bad, 0.8)
+    X = np.random.default_rng(0).standard_normal((2, 3))
+    with pytest.raises(ValueError, match="first"):
+        fit_slot_probe(X, np.array(["primacy", "first"]), np.arange(2), [1.0])
+    with pytest.raises(ValueError, match="sign"):
+        delta_vector("fixed", 1., 1., np.ones(2), sign=2)
+    with pytest.raises(ValueError, match="sign"):
+        delta_vector("gated", 1., 1., np.ones(2), sign=0, p_hat=0.5)
+
+
+def test_logistic_direction_rejects_pca_pipeline():
+    X = np.random.default_rng(0).standard_normal((60, 6))
+    y = (X[:, 0] > 0).astype(int)
+    pipe = make_pipeline(StandardScaler(), PCA(3), LogisticRegression()).fit(X, y)
+    with pytest.raises(ValueError, match="features"):
+        logistic_direction(pipe)
+
+
+@pytest.fixture(scope="module")
+def tiny():
+    return load_model(load_config("configs/tiny_test.yaml").model)
+
+
+def _capture(model, layer):
+    seen = []
+    handle = get_layers(model)[layer].register_forward_hook(
+        lambda _m, _i, out: seen.append((out[0] if isinstance(out, tuple) else out).detach().clone()))
+    return seen, handle
+
+
+def _delta(model, n, coord=3, val=5.0):
+    d = torch.zeros(n, model.config.hidden_size)
+    d[:, coord] = val
+    return d
+
+
+@pytest.mark.network
+def test_alpha_zero_reproduces_generation_and_logits(tiny):
+    model, tok, _ = tiny
+    prompts = [render_fixture(tok, "short").text, render_fixture(tok, "long " * 30).text]
+    zeros = torch.zeros(2, model.config.hidden_size)
+    gen_f, read_f = steering_factories(model, 1, zeros)
+    base = generate_hf(model, tok, prompts, max_new_tokens=8, batch_size=2)
+    steered = generate_hf(model, tok, prompts, max_new_tokens=8, batch_size=2, hook_factory=gen_f)
+    assert base == steered
+    conts = [" some reasoning" + STUB, STUB]
+    pairs = [(tok.convert_tokens_to_ids("▁Fox"), tok.convert_tokens_to_ids("▁Owl"))] * 2
+    a = extract_batch(model, tok, prompts, conts, pairs, [0, 1])
+    b = extract_batch(model, tok, prompts, conts, pairs, [0, 1], hook_factory=read_f)
+    np.testing.assert_array_equal(a.logit_x, b.logit_x)
+    np.testing.assert_array_equal(a.logit_y, b.logit_y)
+
+
+def _layer_output(model, layer, ids, ctx=None):
+    """Layer output of a forward pass; the capture hook is registered inside `ctx`, so after the steer hook."""
+    seen = []
+    with ctx if ctx is not None else contextlib.nullcontext():
+        h = get_layers(model)[layer].register_forward_hook(
+            lambda _m, _i, out: seen.append((out[0] if isinstance(out, tuple) else out).detach().clone()))
+        try:
+            with torch.inference_mode():
+                model(input_ids=ids)
+        finally:
+            h.remove()
+    return seen[0]
+
+
+def _only_coord(diff, coord):
+    rest = diff.clone()
+    rest[..., coord] = 0
+    return torch.allclose(rest, torch.zeros_like(rest))
+
+
+@pytest.mark.network
+def test_hook_positions(tiny):
+    model, _, _ = tiny
+    layer, coord, val = 1, 3, 5.0
+    ids = torch.randint(5, 100, (2, 9))
+    deltas = _delta(model, 2, coord, val)
+    ref = _layer_output(model, layer, ids)
+    prefill = _layer_output(model, layer, ids, steer_hook(model, layer, deltas, None)) - ref
+    assert torch.allclose(prefill[:, :-1], torch.zeros_like(prefill[:, :-1]))
+    assert torch.allclose(prefill[:, -1, coord], torch.full((2,), val)) and _only_coord(prefill, coord)
+    readout = _layer_output(model, layer, ids, steer_hook(model, layer, deltas, torch.tensor([2, 5]))) - ref
+    for b, st in enumerate([2, 5]):
+        assert torch.allclose(readout[b, :st], torch.zeros_like(readout[b, :st]))
+        assert torch.allclose(readout[b, st:, coord], torch.full((9 - st,), val))
+    assert _only_coord(readout, coord)
+
+
+@pytest.mark.network
+def test_decode_step_adds_to_every_row(tiny):
+    model, _, _ = tiny
+    ids = torch.randint(5, 100, (2, 1))
+    ref = _layer_output(model, 1, ids)
+    diff = _layer_output(model, 1, ids, steer_hook(model, 1, _delta(model, 2), None)) - ref
+    assert torch.allclose(diff[:, 0, 3], torch.full((2,), 5.0)) and _only_coord(diff, 3)
+
+
+@pytest.mark.network
+def test_nonzero_delta_changes_generation(tiny):
+    model, tok, _ = tiny
+    prompts = [render_fixture(tok, "short").text]
+    gen_f, _ = steering_factories(model, 1, _delta(model, 1, 3, 50.0))
+    base = generate_hf(model, tok, prompts, max_new_tokens=8, batch_size=1)
+    assert generate_hf(model, tok, prompts, max_new_tokens=8, batch_size=1, hook_factory=gen_f) != base
+
+
+@pytest.mark.network
+def test_hook_removed_after_exception(tiny):
+    model, _, _ = tiny
+    layer = get_layers(model)[1]
+    before = len(layer._forward_hooks)
+    with pytest.raises(RuntimeError, match="boom"):
+        with steer_hook(model, 1, torch.zeros(1, model.config.hidden_size), None):
+            assert len(layer._forward_hooks) == before + 1
+            raise RuntimeError("boom")
+    assert len(layer._forward_hooks) == before
