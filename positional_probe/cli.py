@@ -12,6 +12,7 @@ from .config import Config, LayerSelectionError, check_layers, load_config
 from .data import load_items
 from .extract import merge_extract, run_extract
 from .generate import merge_generate, prepare_generate, run_generate
+from .evaluate import run_evaluate
 from .generate_vllm import STAGE as VLLM_STAGE, merge_generate_vllm, run_generate_vllm
 from .probe import run_train
 from .report import build_report
@@ -20,11 +21,6 @@ from .shard import ShardError, clear_chunks, launch_workers
 from .sweep import (REPORT_STAGE, SELECT_STAGE, clear_steer, merge_steer_report, merge_steer_select,
                     prepare_steer_round, run_steer, run_steer_report, run_steer_select)
 from .yield_check import yield_summary, write_yield
-
-
-def run_evaluate(cfg: Config, run: RunDir) -> None:
-    from .evaluate import run_evaluate as _run  # imported lazily: the v1 evaluate module is rewritten later
-    _run(cfg, run)
 
 
 # The single stage registry; the notebook runs stages through it too.
