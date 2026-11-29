@@ -29,8 +29,9 @@ def test_notebook_structure():
 
 
 def test_real_configs_load():
-    for p in ["configs/llama32_3b_smoke.yaml", "configs/llama31_8b_judgebench_rewardbench.yaml"]:
-        assert load_config(p).model.quant == "auto"
+    assert load_config("configs/llama32_3b_smoke.yaml").model.quant == "auto"
+    # The v1 run was done unquantized.
+    assert load_config("configs/llama31_8b_judgebench_rewardbench.yaml").model.quant == "none"
 
 
 def test_real_config_values():
