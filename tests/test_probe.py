@@ -348,7 +348,7 @@ def test_run_train_writes_gate_and_generalization(trained):
     for ds, r in gen.items():
         sub = pool[pool.dataset == ds]
         assert r["n_rows"] == len(sub) and r["n_positive"] == int(sub.y.sum())
-        assert set(r) == {"n_rows", "n_positive", "probe", "b1", "b2"}
+        assert set(r) == {"n_rows", "n_positive", "n_group_overlap_excluded", "probe", "b1", "b2"}
         assert set(r["probe"]) == {"auroc", "pr_auc"}
 
 
@@ -369,3 +369,16 @@ def test_gate_refuses_yield_run(v2_run):
     tg.to_parquet(run.path / "targets.parquet")
     with pytest.raises(ValueError, match="gate can't run on a yield run"):
         probe.run_gate_and_generalization(cfg, run)
+
+
+def test_loso_excludes_training_rows_sharing_a_group_with_held_out_source():
+    g = np.random.default_rng(0)
+    n = 120
+    dataset = np.where(np.arange(n) < 60, "a", "b")
+    groups = np.arange(n) // 2
+    groups[60:64] = groups[0:4]  # two questions appear in both sources
+    y = (g.random(n) < 0.3).astype(int)
+    X = g.normal(size=(n, 4)) + 2 * y[:, None]
+    out = probe.leave_one_source_out(dataset, y, groups, {"probe": X}, [1.0])
+    assert out["a"]["n_group_overlap_excluded"] == 4 and out["b"]["n_group_overlap_excluded"] == 4
+    assert out["a"]["n_rows"] == 60

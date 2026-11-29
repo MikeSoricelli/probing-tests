@@ -277,6 +277,8 @@ def run_train(cfg: Config, run: RunDir) -> None:
              "n_layers": n_layers, "cells": cells, **baselines}
     run.file("probes/sweep.json").write_text(json.dumps(_json_safe(sweep), indent=2))
     run_gate_and_generalization(cfg, run)
+    from .diagnostics import run_diagnostics  # imported here: diagnostics builds on this module
+    run_diagnostics(cfg, run)
     run.mark_done("train")
 
 
@@ -306,18 +308,22 @@ def _boot_dict(b: BootResult) -> dict:
 def leave_one_source_out(dataset, y, groups, feats: dict, C_grid) -> dict:
     """Per held-out `dataset`: train each feature set on the rest (nested fit_logistic), score the held-out rows.
 
-    Metrics are NaN when the held-out source has no positives or the training rest has one class.
+    Training rows whose group_key also appears in the held-out source are excluded (counted in
+    `n_group_overlap_excluded`). Metrics are NaN when the held-out source has no positives or the
+    remaining training rows have one class.
     """
     dataset, y, groups = np.asarray(dataset), np.asarray(y).astype(int), np.asarray(groups)
     out = {}
     for ds in sorted(set(dataset)):
         te = dataset == ds
-        res = {"n_rows": int(te.sum()), "n_positive": int(y[te].sum())}
+        tr = ~te & ~np.isin(groups, groups[te])  # a question seen in the held-out source never trains
+        res = {"n_rows": int(te.sum()), "n_positive": int(y[te].sum()),
+               "n_group_overlap_excluded": int((~te).sum() - tr.sum())}
         for name, X in feats.items():
-            if len(np.unique(y[~te])) < 2:
+            if len(np.unique(y[tr])) < 2:
                 res[name] = {"auroc": float("nan"), "pr_auc": float("nan")}
                 continue
-            model = fit_logistic(X[~te], y[~te], groups[~te], C_grid)
+            model = fit_logistic(X[tr], y[tr], groups[tr], C_grid)
             res[name] = _metrics(model.predict_proba(X[te])[:, 1], y[te])
         out[ds] = res
     return out
