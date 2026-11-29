@@ -37,7 +37,7 @@ class DataCfg:
 
 @dataclass(frozen=True)
 class PromptCfg:
-    template: str = "v1"  # becomes "v2" once the v2 template exists
+    template: str = "v2"
     # Empty list means "use the default candidates" (resolved in the prompt module).
     label_candidates: list[str] = field(default_factory=list)
     min_label_mass: float = 0.5

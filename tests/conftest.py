@@ -38,7 +38,7 @@ def tok_or_none():
 
 @pytest.fixture
 def items_df():
-    rows = [[f"i{k}", "judgebench", "gpt", f"g{k}", f"Q{k}", f"rx{k}", f"ry{k}", "X" if k % 2 else "Y", "test"]
+    rows = [[f"i{k}", "judgebench", "test", "gpt", f"g{k}", f"Q{k}", f"rx{k}", f"ry{k}", "X" if k % 2 else "Y", "test"]
             for k in range(20)]
     return pd.DataFrame(rows, columns=ITEM_COLUMNS)
 
@@ -61,7 +61,7 @@ def render_fixture(tok, filler):
     from positional_probe.prompts import render
     row = pd.Series({"question": "Q", "response_x": filler, "response_y": "ry",
                      "label_x": "Fox", "label_y": "Owl"})
-    return render(row, 1, tok, "v1", True)
+    return render(row, 1, tok, "v2", True)
 
 
 @pytest.fixture

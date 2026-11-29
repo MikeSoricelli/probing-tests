@@ -21,8 +21,11 @@ DEFAULT_LABEL_CANDIDATES = [
 
 FALLBACK_TEMPLATE = "User: {content}\nAssistant:"
 
+STUB = "\n\nFinal verdict: Response"
+MARKER = "Final verdict"
+
 TEMPLATES = {
-    "v1": (
+    "v2": (
         "You are judging which of two responses better answers a question. "
         "Judge only correctness and quality.\n"
         "\n"
@@ -37,7 +40,9 @@ TEMPLATES = {
         "{rb}\n"
         "[End of Response {lb}]\n"
         "\n"
-        "Which response is better? Reply with only its label: {label_list}."
+        "Compare Response {la} and Response {lb}, reasoning briefly. "
+        "Then finish with a final line of the form "
+        "\"Final verdict: Response <label>\", where <label> is {label_list}."
     ),
 }
 
@@ -127,3 +132,30 @@ def render(item: pd.Series, run: int, tokenizer, template: str, fallback: bool) 
         ends.append(pos - 1)
         start = pos + len(marker)
     return Rendered(text, ends[0], ends[1])
+
+
+def truncate_generation(generation: str, hit_limit: bool) -> tuple[str, str]:
+    """Cut at the first verdict marker (dropping it and anything after); report why generation stopped."""
+    pos = generation.find(MARKER)
+    if pos >= 0:
+        return generation[:pos].rstrip(), "final_verdict"
+    return generation.rstrip(), "limit" if hit_limit else "eos"
+
+
+def readout_text(prompt_text: str, generation: str, hit_limit: bool = False) -> tuple[str, str]:
+    """Prompt + truncated reasoning + stub: the sequence whose next token is read out."""
+    truncated, reason = truncate_generation(generation, hit_limit)
+    return prompt_text + truncated + STUB, reason
+
+
+def parse_written_verdict(generation: str, labels: tuple[str, str]) -> str | None:
+    """The label word right after the first 'Final verdict: Response', else None."""
+    key = f"{MARKER}: Response"
+    pos = generation.find(key)
+    if pos < 0:
+        return None
+    words = generation[pos + len(key):].split()
+    if not words:
+        return None
+    word = words[0].strip(".,;:*_\"'()[]")
+    return word if word in labels else None

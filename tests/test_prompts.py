@@ -3,7 +3,8 @@ import pytest
 
 from positional_probe.config import Config, ModelCfg, PromptCfg
 from positional_probe.prompts import (DEFAULT_LABEL_CANDIDATES, TEMPLATES, Label, assign_labels,
-                                      build_label_pool, generation_prefix, label_candidates, render)
+                                      build_label_pool, generation_prefix, label_candidates, render,
+                                      STUB, parse_written_verdict, readout_text, truncate_generation)
 
 
 @pytest.mark.network
@@ -26,18 +27,53 @@ def test_assign_labels_distinct_and_seeded(items_df, fake_pool):
 
 
 def test_render_order_and_neutral_wording(item_row, tok_or_none):
-    r1 = render(item_row, 1, tok_or_none, "v1", fallback=True)
-    r2 = render(item_row, 2, tok_or_none, "v1", fallback=True)
+    r1 = render(item_row, 1, tok_or_none, "v2", fallback=True)
+    r2 = render(item_row, 2, tok_or_none, "v2", fallback=True)
     assert r1.text.index(item_row.response_x) < r1.text.index(item_row.response_y)
     assert r2.text.index(item_row.response_y) < r2.text.index(item_row.response_x)
     assert f"[Response {item_row.label_x}]\n{item_row.response_x}" in r2.text
     for word in [" first", " second", " above", " below"]:
-        assert word not in TEMPLATES["v1"].lower()
+        assert word not in TEMPLATES["v2"].lower()
     assert r1.text[:r1.end_first].endswith(item_row.response_x)
     assert r1.text[r1.end_first:r1.end_second].count(item_row.response_y) == 1
     assert r1.text[:r1.end_second].endswith(item_row.response_y)
     lx, ly = sorted([item_row.label_x, item_row.label_y])
     assert f"{lx} or {ly}." in r1.text
+
+
+def test_v2_refers_by_label_only(item_row):
+    for run in (1, 2):
+        low = render(item_row, run, None, "v2", fallback=True).text.lower()
+        for word in ["first", "second", "above", "below"]:
+            assert word not in low
+        assert "final verdict: response" in low
+
+
+def test_truncate_at_first_marker():
+    g = "A is wrong.\nFinal verdict: Response Fox\nActually Owl."
+    t, why = truncate_generation(g, hit_limit=False)
+    assert t == "A is wrong." and why == "final_verdict"
+    assert truncate_generation("abc  ", True) == ("abc", "limit")
+    assert truncate_generation("abc", False) == ("abc", "eos")
+
+
+def test_readout_ends_with_stub():
+    text, why = readout_text("PROMPT", "reasoning Final verdict: Response Fox")
+    assert text == "PROMPTreasoning" + STUB and why == "final_verdict"
+
+
+def test_written_verdict():
+    assert parse_written_verdict("x Final verdict: Response Owl", ("Fox", "Owl")) == "Owl"
+    assert parse_written_verdict("no verdict", ("Fox", "Owl")) is None
+    assert parse_written_verdict("Final verdict: Response Bat", ("Fox", "Owl")) is None
+
+
+@pytest.mark.network
+def test_label_pool_single_token_after_stub(tok):
+    prefix = generation_prefix(tok, True) + "Some reasoning." + STUB
+    for lab in build_label_pool(tok, DEFAULT_LABEL_CANDIDATES, prefix):
+        ids = tok(prefix + lab.text, add_special_tokens=False).input_ids
+        assert ids[-1] == lab.token_id and len(ids) == len(tok(prefix, add_special_tokens=False).input_ids) + 1
 
 
 def test_label_candidates_default_and_override():
@@ -57,6 +93,6 @@ def test_generation_prefix_chat_and_fallback(tok):
 
 @pytest.mark.network
 def test_render_with_chat_template_offsets(item_row, tok):
-    r = render(item_row, 1, tok, "v1", fallback=False)
+    r = render(item_row, 1, tok, "v2", fallback=False)
     assert r.text[:r.end_first].endswith(item_row.response_x)
     assert r.text[:r.end_second].endswith(item_row.response_y)
