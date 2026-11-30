@@ -13,7 +13,8 @@ steer:
   alphas: [0, 1]
   n_random: 1
   selection_folds: [0]
-  reporting_folds: [1]   # n_splits is 2, so the default folds [2, 3, 4] would be empty
+  reporting_folds: [1]   # the default folds [2, 3, 4] are out of range for n_splits 2; with
+                         # selection_folds [0] the selection and reporting sets stay disjoint
   selection_n: 4
   reporting_pool_n: 4
   slot_min: 1
