@@ -6,12 +6,26 @@ model:
   chat_template_fallback: true
 data:
   limit: 12
-prompt:
-  min_label_mass: 0.0
 probe:
   n_splits: 2
   n_boot: 50
 steer:
-  alphas: [-1, 0, 1]
+  alphas: [0, 1]
   n_random: 1
   selection_folds: [0]
+  reporting_folds: [1]   # the default folds [2, 3, 4] are out of range for n_splits 2; with
+                         # selection_folds [0] the selection and reporting sets stay disjoint
+  selection_n: 4
+  reporting_pool_n: 4
+  slot_min: 1
+generate:
+  max_new_tokens: 16
+yield:
+  n_pool: 8
+  n_test: 4
+# A random-weight model puts almost no mass on the label tokens, so the 0.9 gate would drop every pair.
+# Relax it so tests exercise every stage; real configs keep the 0.9 / 5% defaults.
+quality:
+  min_label_mass: 0.0
+  drop_budget: 1.0
+  eps: 0.0        # tiny-model logit gaps are ~0.1, far under the real 0.5 near-tie cutoff

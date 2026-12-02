@@ -1,6 +1,0 @@
-name: llama31_8b_judgebench_rewardbench
-model:
-  name: meta-llama/Llama-3.1-8B-Instruct
-  quant: auto
-steer:
-  alphas: [-8, -4, -2, -1, 0, 1, 2, 4, 8]

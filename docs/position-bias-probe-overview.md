@@ -300,7 +300,7 @@ Requires `transformers>=4.56`. Tested with Python 3.12, torch 2.14.1, transforme
 |---|---|---|---|
 | 1. Plumbing | `python -m positional_probe run configs/tiny_test.yaml --limit 12` | Does the install work? Numbers are meaningless (random-weight model). | ~15 s, CPU |
 | 2. Smoke | `python -m positional_probe run configs/llama32_3b_smoke.yaml` | Real model, 40 items per dataset. Check label mass, prompt sanity, runtime. | small GPU |
-| 3. Main | `python -m positional_probe run configs/llama31_8b_judgebench_rewardbench.yaml` | Full data. | the long one |
+| 3. Main | `python -m positional_probe run configs/llama31_8b_v2.yaml` | Full data. | the long one |
 
 The smoke config is too small for reliable confidence intervals. Use it to check plumbing, not to draw conclusions.
 
@@ -372,7 +372,7 @@ Defaults from `positional_probe/config.py`:
 | | `noninferiority_pp` | 2.0 | accuracy margin in percentage points |
 | | `label_mass_ratio` | 0.9 | steered mass must stay ≥ 0.9 × unsteered |
 
-Shipped configs: `llama32_3b_smoke.yaml` (Llama-3.2-3B-Instruct, limit 40), `llama31_8b_judgebench_rewardbench.yaml` (Llama-3.1-8B-Instruct, full), `tiny_test.yaml` (random tiny model; 2 folds, 50 bootstrap resamples, for tests).
+Shipped configs: `llama32_3b_smoke.yaml` (Llama-3.2-3B-Instruct, limit 40), `llama32_3b_v2.yaml` (Llama-3.2-3B-Instruct, debug run), `llama31_8b_v2.yaml` (Llama-3.1-8B-Instruct, full), `tiny_test.yaml` (random tiny model; 2 folds, 50 bootstrap resamples, for tests).
 
 ---
 

@@ -1,151 +1,169 @@
-"""Grouped ridge probes for p, output-only baselines and the layer sweep (spec 7.2-7.4)."""
+"""Logistic position-driven probe, output-only baselines and the layer sweep (spec 7.1-7.3).
+
+Rows are (pair, run) of kept pairs; the label y is 1 when that run's verdict went against the pair's
+reference verdict (the run was position-driven). Folds are fixed once per pair on the training pool.
+"""
 from __future__ import annotations
 
 import json
+from typing import NamedTuple
 
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LinearRegression, Ridge
-from sklearn.model_selection import GroupKFold
+from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from typing import NamedTuple
-
-from .config import BOOTSTRAP, FOLDS, SHUFFLE, Config, rng
-from .metrics import (BootResult, flag_metrics, group_bootstrap_diff, per_item, r2, sign_accuracy,
-                      spearman)
+from .config import BOOTSTRAP, FOLDS, Config, rng
+from .metrics import BootResult, auroc, group_bootstrap_diff, pr_auc
 from .runs import RunDir
-from .targets import add_run_d
+from .targets import DropBudgetError, add_run_d, budget_breaches
 
-POSITION = "last"  # v1 analyses use the last prompt token only (spec 7.1)
+MAX_ITER = 2000
+TABLE_COLUMNS = ["row", "item_id", "run", "group_key", "dataset", "y", "slot_run", "d", "label_mass",
+                 "reasoning_tokens", "hit_limit", "n_prompt_tokens", "len_diff"]
+OOF_COLUMNS = ["row", "item_id", "run", "fold", "y", "score"]
 
 
 # ---------------------------------------------------------------- folds and fitting
 
-def make_folds(groups: np.ndarray, n_splits: int, gen: np.random.Generator, *, dataset: str) -> np.ndarray:
-    """Fold id per row: GroupKFold over groups relabeled by a seeded permutation of the unique groups."""
-    ug, inv = np.unique(np.asarray(groups), return_inverse=True)
-    k = len(ug)
+def make_folds(groups, strata, n_splits: int, gen: np.random.Generator, *, dataset: str) -> np.ndarray:
+    """Fold id per element: StratifiedGroupKFold on `strata` (pair is inconsistent), grouped by `groups`.
+
+    Called on pairs; rows inherit their pair's fold, so both runs of a pair (and every pair of a
+    group_key) share a fold. The shuffle seed is drawn from `gen`.
+    """
+    groups, strata = np.asarray(groups), np.asarray(strata).astype(bool)
+    if len(groups) != len(strata):
+        raise ValueError(f"{dataset}: {len(groups)} groups but {len(strata)} strata")
+    k = len(np.unique(groups))
     if k < n_splits:
         raise ValueError(f"{dataset}: only {k} groups after drops; need ≥ {n_splits}")
-    relabeled = gen.permutation(k)[inv]
-    folds = np.empty(len(inv), dtype=np.int64)
-    for f, (_, test) in enumerate(GroupKFold(n_splits).split(np.zeros(len(inv)), groups=relabeled)):
+    cv = StratifiedGroupKFold(n_splits, shuffle=True, random_state=int(gen.integers(2**31 - 1)))
+    folds = np.empty(len(groups), dtype=np.int64)
+    for f, (_, test) in enumerate(cv.split(np.zeros(len(groups)), strata, groups)):
         folds[test] = f
     return folds
 
 
-def _alpha_path_predictions(Z: np.ndarray, yc: np.ndarray, Zv: np.ndarray, alphas: np.ndarray) -> np.ndarray:
-    """Ridge (no intercept, centered Z and yc) predictions on Zv for every alpha, from one eigendecomposition.
+def _pipeline(C: float, pca_k: int | None = None) -> Pipeline:
+    steps = [StandardScaler()]
+    if pca_k is not None:
+        steps.append(PCA(pca_k, random_state=0))
+    steps.append(LogisticRegression(C=C, class_weight="balanced", max_iter=MAX_ITER))
+    return make_pipeline(*steps)
 
-    Dual form when n <= d: w = Z^T U diag(1/(lam+alpha)) U^T yc with Z Z^T = U diag(lam) U^T.
-    Primal form otherwise: w = V diag(1/(lam+alpha)) V^T Z^T yc with Z^T Z = V diag(lam) V^T.
-    Returns an array of shape (len(Zv), len(alphas)).
+
+def fit_logistic(X, y, groups, C_grid, pca_k: int | None = None) -> Pipeline:
+    """StandardScaler → [PCA(k)] → balanced LogisticRegression, C tuned by grouped inner CV, refit on all rows.
+
+    Inner CV is StratifiedGroupKFold(min(5, n_groups)) scored by mean AUROC; inner folds whose
+    validation (or training) rows have one class are skipped, and the first best C wins (as GridSearchCV).
     """
-    if Z.shape[0] <= Z.shape[1]:
-        lam, U = np.linalg.eigh(Z @ Z.T)
-        A, b = (Zv @ Z.T) @ U, U.T @ yc
+    X, y, groups = np.asarray(X), np.asarray(y).astype(int), np.asarray(groups)
+    grid = [float(c) for c in C_grid]
+    if len(grid) > 1:
+        cv = StratifiedGroupKFold(min(5, len(np.unique(groups))))
+        scores = [[] for _ in grid]
+        for tr, va in cv.split(X, y, groups):
+            if len(np.unique(y[va])) < 2 or len(np.unique(y[tr])) < 2:
+                continue
+            for j, C in enumerate(grid):
+                scores[j].append(auroc(_pipeline(C, pca_k).fit(X[tr], y[tr]).decision_function(X[va]), y[va]))
+        means = [np.mean(s) if s else -np.inf for s in scores]
+        best = grid[int(np.argmax(means))]
     else:
-        lam, V = np.linalg.eigh(Z.T @ Z)
-        A, b = Zv @ V, V.T @ (Z.T @ yc)
-    lam = np.clip(lam, 0.0, None)
-    return A @ (b[:, None] / (lam[:, None] + alphas[None, :]))
+        best = grid[0]
+    return _pipeline(best, pca_k).fit(X, y)
 
 
-def fit_ridge(X: np.ndarray, y: np.ndarray, groups: np.ndarray, alphas) -> Pipeline:
-    """StandardScaler + Ridge with alpha chosen by inner GroupKFold(min(5, n_groups)) on mean MSE.
-
-    Selects the same alpha as GridSearchCV(make_pipeline(StandardScaler(), Ridge()),
-    {"ridge__alpha": alphas}, cv=GroupKFold(...), scoring="neg_mean_squared_error"), but
-    scores all alphas of an inner fold from one eigendecomposition, then refits once.
-    """
-    alphas_arr = np.asarray(alphas, dtype=np.float64)
-    y = np.asarray(y, dtype=np.float64)
-    n_groups = len(np.unique(groups))
-    cv = GroupKFold(min(5, n_groups))
-    fold_mse = []
-    for tr, va in cv.split(X, y, groups):
-        scaler = StandardScaler().fit(X[tr])
-        Z = scaler.transform(X[tr]).astype(np.float64)
-        Zv = scaler.transform(X[va]).astype(np.float64)
-        y_mean = y[tr].mean()
-        pred = _alpha_path_predictions(Z, y[tr] - y_mean, Zv, alphas_arr) + y_mean
-        fold_mse.append(np.mean((pred - y[va][:, None]) ** 2, axis=0))
-    best = float(alphas_arr[int(np.argmin(np.mean(fold_mse, axis=0)))])  # first best, as GridSearchCV
-    return make_pipeline(StandardScaler(), Ridge(alpha=best)).fit(X, y)
+def fitted_C(model: Pipeline) -> float:
+    return float(model.named_steps["logisticregression"].C)
 
 
 def b1_features(d) -> np.ndarray:
-    return np.asarray(d, dtype=np.float64)[:, None]
-
-
-def b2_features(d, label_mass) -> np.ndarray:
     d = np.asarray(d, dtype=np.float64)
-    return np.column_stack([d, np.abs(d), d ** 2, np.asarray(label_mass, dtype=np.float64)])
+    return np.column_stack([d, np.abs(d)])
 
 
-def fit_linear(X, y) -> LinearRegression:
-    return LinearRegression().fit(X, y)
+def b2_features(d, label_mass, reasoning_tokens, hit_limit, n_prompt_tokens, len_diff) -> np.ndarray:
+    d = np.asarray(d, dtype=np.float64)
+    rest = [np.asarray(v, dtype=np.float64) for v in (label_mass, reasoning_tokens, hit_limit, n_prompt_tokens,
+                                                       len_diff)]
+    return np.column_stack([d, np.abs(d), *rest])
 
 
-def oof_predict(fit_fn, X, y, groups, folds) -> tuple[np.ndarray, list]:
-    """Out-of-fold predictions; models are returned in ascending fold order."""
+def oof_scores(fit_fn, X, y, groups, folds) -> tuple[np.ndarray, list[Pipeline]]:
+    """Out-of-fold P(y=1) per row and the fold models in ascending fold order."""
     y, groups, folds = np.asarray(y), np.asarray(groups), np.asarray(folds)
-    pred = np.full(len(y), np.nan)
+    score = np.full(len(y), np.nan)
     models = []
     for k in np.unique(folds):
-        test = folds == k
-        model = fit_fn(X[~test], y[~test], groups[~test])
-        pred[test] = model.predict(X[test])
+        te = folds == k
+        model = fit_fn(X[~te], y[~te], groups[~te])
+        score[te] = model.predict_proba(X[te])[:, 1]
         models.append(model)
-    return pred, models
-
-
-def average_runs(X: np.ndarray, item_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per-item mean activation, with the unique item ids in sorted order."""
-    ids, inv = np.unique(np.asarray(item_ids), return_inverse=True)
-    order = np.argsort(inv, kind="stable")
-    counts = np.bincount(inv)
-    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
-    sums = np.add.reduceat(np.asarray(X)[order], starts, axis=0)
-    return sums / counts[:, None], ids
+    return score, models
 
 
 # ---------------------------------------------------------------- run-folder data
 
-def dataset_table(run: RunDir, dataset: str) -> pd.DataFrame:
-    """Per-row (item, run) table of non-dropped items of `dataset`, with folds; also written to probes/."""
-    cfg = run.cfg
-    targets = pd.read_parquet(run.file("targets.parquet"))
-    t = targets[(targets.dataset == dataset) & ~targets.dropped]
+def _pair_rows(run: RunDir, pairs: pd.DataFrame, label: str) -> pd.DataFrame:
+    """Per-run rows of `pairs` (kept targets rows), joined to the activation index, logits and items."""
     idx = pd.read_parquet(run.file("activations/index.parquet"))
-    idx = idx[idx.item_id.isin(t.item_id)]
-    lg = add_run_d(pd.read_parquet(run.file("logits.parquet")))[["item_id", "run", "d", "label_mass", "n_tokens"]]
-    items = pd.read_parquet(run.file("items.parquet"))[["item_id", "response_x", "response_y", "meta_split"]]
+    idx = idx[idx.item_id.isin(pairs.item_id)]
+    lg = pd.read_parquet(run.file("logits.parquet"))
+    lg = add_run_d(lg[lg.setting == "unsteered"])
+    lg = lg[["item_id", "run", "d", "label_mass", "reasoning_tokens", "hit_limit", "n_prompt_tokens"]]
+    items = pd.read_parquet(run.file("items.parquet"))[["item_id", "response_x", "response_y"]]
     df = (idx.merge(lg, on=["item_id", "run"])
-             .merge(t[["item_id", "group_key", "p", "consistent", "abs_c"]], on="item_id")
+             .merge(pairs[["item_id", "group_key", "dataset", "y1", "y2"]], on="item_id")
              .merge(items, on="item_id"))
-    if len(df) != 2 * len(t):
-        raise ValueError(f"{dataset}: expected 2 activation rows per non-dropped item, got {len(df)} for {len(t)}")
-    len_x, len_y = df.response_x.str.len(), df.response_y.str.len()
+    if len(df) != 2 * len(pairs) or set(zip(df.item_id, df.run)) != {(i, r) for i in pairs.item_id for r in (1, 2)}:
+        raise ValueError(f"{label}: expected one activation row per run of each kept pair, got {len(df)} rows "
+                         f"for {len(pairs)} pairs")
     run1 = df.run == 1
-    df["len_first"] = np.where(run1, len_x, len_y)
-    df["len_second"] = np.where(run1, len_y, len_x)
-    df = df.sort_values("row").reset_index(drop=True)
-    df = df[["row", "item_id", "run", "group_key", "p", "d", "label_mass", "consistent", "abs_c",
-             "len_first", "len_second", "n_tokens", "meta_split"]]
-    df["fold"] = make_folds(df.group_key.to_numpy(), cfg.probe.n_splits, rng(cfg, FOLDS), dataset=dataset)
-    df.to_parquet(run.file(f"probes/{dataset}/table.parquet"))
+    df["y"] = df.y1.where(run1, df.y2)
+    df["slot_run"] = np.where(df.d > 0, "first", "second")
+    len_x, len_y = df.response_x.str.len(), df.response_y.str.len()
+    df["len_diff"] = np.where(run1, len_x - len_y, len_y - len_x)
+    return df.sort_values("row").reset_index(drop=True)[TABLE_COLUMNS]
+
+
+def _kept(run: RunDir, role: str) -> pd.DataFrame:
+    t = pd.read_parquet(run.file("targets.parquet"))
+    return t[(t.role == role) & ~t.dropped].sort_values("item_id").reset_index(drop=True)
+
+
+def pool_table(run: RunDir) -> pd.DataFrame:
+    """Per-row (pair, run) table of kept pool pairs with pair-level folds; written to probes/pool_table.parquet."""
+    cfg = run.cfg
+    pairs = _kept(run, "pool")
+    pairs["fold"] = make_folds(pairs.group_key.to_numpy(), ~pairs.consistent.to_numpy().astype(bool),
+                               cfg.probe.n_splits, rng(cfg, FOLDS), dataset="pool")
+    df = _pair_rows(run, pairs, "pool")
+    df["y"] = df.y.astype(bool)
+    df["fold"] = df.item_id.map(pairs.set_index("item_id").fold).astype(np.int64)
+    df.to_parquet(run.file("probes/pool_table.parquet"))
     return df
+
+
+def test_table(run: RunDir) -> pd.DataFrame:
+    """Per-row table of kept test (JudgeBench) pairs; y is NA when the test labels are masked."""
+    return _pair_rows(run, _kept(run, "test"), "test")
+
+
+test_table.__test__ = False  # not a pytest test
 
 
 def _n_layers(run: RunDir) -> int:
     meta = json.loads((run.path / "metadata.json").read_text())
     if meta.get("n_layers") is not None:
         return int(meta["n_layers"])
-    return len(list((run.path / "activations" / POSITION).glob("layer_*.npy")))
+    return len(list((run.path / "activations" / run.cfg.probe.primary_position).glob("layer_*.npy")))
 
 
 def available_layers(cfg: Config, run: RunDir) -> list[int]:
@@ -154,203 +172,209 @@ def available_layers(cfg: Config, run: RunDir) -> list[int]:
 
 
 def primary_layer(cfg: Config, run: RunDir) -> int:
-    """The gate's probe layer: cfg.probe.primary_layer, else n_layers // 2."""
+    """The primary probe layer: cfg.probe.primary_layer, else n_layers // 2."""
     return cfg.probe.primary_layer if cfg.probe.primary_layer is not None else _n_layers(run) // 2
 
 
-def _load_layer(run: RunDir, layer: int, rows: np.ndarray) -> np.ndarray:
-    acts = np.load(run.path / "activations" / POSITION / f"layer_{layer:02d}.npy", mmap_mode="r")
+def _load_layer(run: RunDir, position: str, layer: int, rows: np.ndarray) -> np.ndarray:
+    acts = np.load(run.path / "activations" / position / f"layer_{layer:02d}.npy", mmap_mode="r")
     return np.asarray(acts[rows], dtype=np.float32)
-
-
-def _scores(pred: np.ndarray, t: pd.DataFrame) -> dict:
-    y, ids = t.p.to_numpy(), t.item_id.to_numpy()
-    pred_item, _ = per_item(pred, ids)
-    y_item, _ = per_item(y, ids)
-    return {"spearman_row": spearman(pred, y), "spearman_item": spearman(pred_item, y_item),
-            "r2_row": r2(pred, y), "r2_item": r2(pred_item, y_item), "sign_acc": sign_accuracy(pred, y)}
-
-
-def _tertiles(pred: np.ndarray, t: pd.DataFrame) -> pd.DataFrame:
-    """Spearman of the probe within item-level |c| tertiles (spec 7.3 uncertainty check)."""
-    abs_c = t.groupby("item_id").abs_c.first()
-    tert = pd.qcut(abs_c.rank(method="first"), 3, labels=False)
-    row_tert = tert.reindex(t.item_id).to_numpy()
-    out = []
-    for k in range(3):
-        m = row_tert == k
-        sub = t[m]
-        pred_item, _ = per_item(pred[m], sub.item_id.to_numpy())
-        y_item, _ = per_item(sub.p.to_numpy(), sub.item_id.to_numpy())
-        c = abs_c[tert == k]
-        out.append({"tertile": k, "abs_c_lo": float(c.min()), "abs_c_hi": float(c.max()),
-                    "n_items": int(len(c)), "spearman_row": spearman(pred[m], sub.p.to_numpy()),
-                    "spearman_item": spearman(pred_item, y_item)})
-    return pd.DataFrame(out)
-
-
-# ---------------------------------------------------------------- stage
-
-def train_dataset(cfg: Config, run: RunDir, dataset: str, layers: list[int], primary: int) -> None:
-    t = dataset_table(run, dataset)
-    y, groups, folds = t.p.to_numpy(), t.group_key.to_numpy(), t.fold.to_numpy()
-    ids, rows = t.item_id.to_numpy(), t.row.to_numpy()
-    out = run.path / "probes" / dataset
-
-    def ridge(X, y_, g):
-        return fit_ridge(X, y_, g, cfg.probe.ridge_alphas)
-
-    def linear(X, y_, g):
-        return fit_linear(X, y_)
-
-    # item-level view for the averaged-activation probe; rows map back via item_inv
-    uids, item_inv = np.unique(ids, return_inverse=True)
-    first = t.groupby("item_id").first().reindex(uids)
-    y_item, g_item, f_item = first.p.to_numpy(), first.group_key.to_numpy(), first.fold.to_numpy()
-    y_shuffled = rng(cfg, SHUFFLE).permutation(y_item)[item_inv]  # rows of an item stay tied
-
-    preds: list[tuple[int, str, np.ndarray]] = []
-    length_X = np.column_stack([t.len_first, t.len_second, t.len_first > t.len_second, t.n_tokens]).astype(float)
-    for name, X in (("b1", b1_features(t.d)), ("b2", b2_features(t.d, t.label_mass)), ("length", length_X)):
-        preds.append((-1, name, oof_predict(linear, X, y, groups, folds)[0]))
-
-    for layer in layers:
-        X = _load_layer(run, layer, rows)
-        pred, models = oof_predict(ridge, X, y, groups, folds)
-        for k, model in zip(np.unique(folds), models):
-            joblib.dump(model, out / f"layer_{layer:02d}_fold{k}.joblib")
-        preds.append((layer, "probe", pred))
-        Xa, _ = average_runs(X, ids)
-        preds.append((layer, "avg_probe", oof_predict(ridge, Xa, y_item, g_item, f_item)[0][item_inv]))
-        if layer == primary:
-            preds.append((layer, "shuffled", oof_predict(ridge, X, y_shuffled, groups, folds)[0]))
-            _tertiles(pred, t).to_parquet(out / "tertiles.parquet")
-
-    pd.concat([pd.DataFrame({"row": rows, "item_id": ids, "layer": layer, "model": name, "pred": pred})
-               for layer, name, pred in preds], ignore_index=True).to_parquet(out / "oof.parquet")
-    pd.DataFrame([{"layer": layer, "model": name, **_scores(pred, t)}
-                  for layer, name, pred in preds]).to_parquet(out / "sweep.parquet")
-
-
-# ---------------------------------------------------------------- gate, flags, generalization (spec 7.4-7.6)
-
-class GateResult(NamedTuple):
-    passed: bool
-    b1: BootResult
-    b2: BootResult
-
-
-def gate(p_hat, b1_hat, b2_hat, y, groups, n_boot: int, gen: np.random.Generator) -> GateResult:
-    """Paired group bootstrap of Spearman(probe) - Spearman(B); passes when both CIs exclude 0 from below."""
-    b1 = group_bootstrap_diff(spearman, p_hat, b1_hat, y, groups, n_boot, gen)
-    b2 = group_bootstrap_diff(spearman, p_hat, b2_hat, y, groups, n_boot, gen)
-    return GateResult(bool(b1.lo > 0 and b2.lo > 0), b1, b2)
-
-
-def gpt_to_claude_split(table: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Positional (train, test) indices: gpt rows with no group in the claude split; all claude rows."""
-    split, groups = table.meta_split.to_numpy(), table.group_key.to_numpy()
-    claude = split == "claude"
-    train = (split == "gpt") & ~np.isin(groups, np.unique(groups[claude]))
-    return np.flatnonzero(train), np.flatnonzero(claude)
 
 
 def _json_safe(v):
     if isinstance(v, dict):
         return {k: _json_safe(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_json_safe(x) for x in v]
     if isinstance(v, float) and np.isnan(v):
         return None
     return v
 
 
-def _boot_dict(b: BootResult) -> dict:
-    return _json_safe(b._asdict())
+def _cell(position: str, layer: int) -> str:
+    return f"{position}_{layer:02d}"
 
 
-def _oof_at(run: RunDir, dataset: str, t: pd.DataFrame, model: str, layer: int) -> np.ndarray:
-    oof = pd.read_parquet(run.path / "probes" / dataset / "oof.parquet")
-    o = oof[(oof.model == model) & (oof.layer == layer)].set_index("row").pred
-    return o.reindex(t.row).to_numpy()
+# ---------------------------------------------------------------- stage
+
+def _check_budget(cfg: Config, run: RunDir) -> None:
+    breaches = budget_breaches(pd.read_parquet(run.file("targets.parquet")), cfg.quality.drop_budget)
+    if breaches:
+        detail = "; ".join(f"{ds}: {rate:.1%} of pairs dropped, mostly {reason}" for ds, rate, reason in breaches)
+        raise DropBudgetError(f"drop budget {cfg.quality.drop_budget:.0%} exceeded ({detail}); not training")
 
 
-def _gate_dataset(cfg: Config, run: RunDir, dataset: str, t: pd.DataFrame, primary: int) -> GateResult:
-    return gate(_oof_at(run, dataset, t, "probe", primary), _oof_at(run, dataset, t, "b1", -1),
-                _oof_at(run, dataset, t, "b2", -1), t.p.to_numpy(), t.group_key.to_numpy(),
-                cfg.probe.n_boot, rng(cfg, BOOTSTRAP))  # fresh generator: independent of dataset order
-
-
-def _generalize(cfg: Config, run: RunDir, primary: int, src: tuple, tgt: tuple) -> list[dict]:
-    """Fit probe/b1/b2 on all source rows, score Spearman and R^2 on all target rows."""
-    (src_name, src_t, src_rows), (tgt_name, tgt_t, tgt_rows) = src, tgt
-    Xs, Xt = _load_layer(run, primary, src_rows), _load_layer(run, primary, tgt_rows)
-    ys, yt = src_t.p.to_numpy(), tgt_t.p.to_numpy()
-    probe = fit_ridge(Xs, ys, src_t.group_key.to_numpy(), cfg.probe.ridge_alphas)
-    b1 = fit_linear(b1_features(src_t.d), ys)
-    b2 = fit_linear(b2_features(src_t.d, src_t.label_mass), ys)
-    preds = {"probe": probe.predict(Xt), "b1": b1.predict(b1_features(tgt_t.d)),
-             "b2": b2.predict(b2_features(tgt_t.d, tgt_t.label_mass))}
-    return [{"train": src_name, "test": tgt_name, "model": m, "spearman": spearman(pr, yt), "r2": r2(pr, yt)}
-            for m, pr in preds.items()]
-
-
-def run_gate_and_generalization(cfg: Config, run: RunDir) -> None:
-    primary = primary_layer(cfg, run)
-    base = run.path / "probes"
-    present = [ds for ds in ("judgebench", "rewardbench") if (base / ds / "oof.parquet").exists()]
-    tables = {ds: pd.read_parquet(base / ds / "table.parquet") for ds in present}
-
-    gate_out: dict = {"dataset": "judgebench", "layer": primary}
-    if "judgebench" in tables:
-        res = _gate_dataset(cfg, run, "judgebench", tables["judgebench"], primary)
-        gate_out.update(passed=res.passed, b1=_boot_dict(res.b1), b2=_boot_dict(res.b2))
-    else:
-        gate_out.update(passed=False, skipped="judgebench not in run")
-    if "rewardbench" in tables:
-        res = _gate_dataset(cfg, run, "rewardbench", tables["rewardbench"], primary)
-        gate_out["report_only"] = {"rewardbench": {"passed": res.passed, "b1": _boot_dict(res.b1),
-                                                   "b2": _boot_dict(res.b2)}}
-    (base / "gate.json").write_text(json.dumps(gate_out, indent=2))
-
-    for ds, t in tables.items():
-        p_hat = _oof_at(run, ds, t, "probe", primary)
-        flags = flag_metrics(p_hat, t.d.to_numpy(), t.consistent.to_numpy())
-        (base / ds / "flags.json").write_text(json.dumps(_json_safe(flags), indent=2))
-
-    def full(ds):
-        return ds, tables[ds], tables[ds].row.to_numpy()
-
-    def subset(ds, name, idx):
-        t = tables[ds].iloc[idx]
-        return name, t, t.row.to_numpy()
-
-    cells, skipped, rows = [], [], []
-    if "judgebench" in tables and "rewardbench" in tables:
-        cells += [(full("judgebench"), full("rewardbench")), (full("rewardbench"), full("judgebench"))]
-    else:
-        skipped += [{"train": a, "test": b, "reason": "dataset not in run"}
-                    for a, b in (("judgebench", "rewardbench"), ("rewardbench", "judgebench"))]
-    if "judgebench" in tables:
-        tr, te = gpt_to_claude_split(tables["judgebench"])
-        if len(tr) and len(te):
-            cells.append((subset("judgebench", "judgebench-gpt", tr), subset("judgebench", "judgebench-claude", te)))
-        else:
-            skipped.append({"train": "judgebench-gpt", "test": "judgebench-claude", "reason": "empty split"})
-    else:
-        skipped.append({"train": "judgebench-gpt", "test": "judgebench-claude", "reason": "dataset not in run"})
-    for src, tgt in cells:
-        rows += _generalize(cfg, run, primary, src, tgt)
-    pd.DataFrame(rows, columns=["train", "test", "model", "spearman", "r2"]).to_parquet(base / "generalization.parquet")
-    (base / "generalization.json").write_text(json.dumps({"skipped": skipped}, indent=2))
+def _write_oof(run: RunDir, name: str, t: pd.DataFrame, score: np.ndarray) -> None:
+    out = t[["row", "item_id", "run", "fold", "y"]].assign(score=score)
+    out[OOF_COLUMNS].to_parquet(run.file(f"probes/oof_{name}.parquet"))
 
 
 def run_train(cfg: Config, run: RunDir) -> None:
+    """Budget check, pool table, OOF sweep over positions × layers, B1/B2 OOF, final probes; marks train done."""
+    _check_budget(cfg, run)
     layers = available_layers(cfg, run)
     primary = primary_layer(cfg, run)
     if primary not in layers:
         raise ValueError(f"primary layer {primary} is not in probe.layers {layers}; "
                          f"include it in --layers or set probe.primary_layer to one of them")
-    present = set(pd.read_parquet(run.file("targets.parquet")).dataset)
-    for dataset in (ds for ds in cfg.data.datasets if ds in present):
-        train_dataset(cfg, run, dataset, layers, primary)
+    positions, primary_pos = list(cfg.probe.positions), cfg.probe.primary_position
+    if primary_pos not in positions:
+        raise ValueError(f"primary position {primary_pos!r} is not in probe.positions {positions}")
+    n_layers = _n_layers(run)
+    grid = cfg.probe.C_grid
+
+    t = pool_table(run)
+    y, groups, folds, rows = t.y.to_numpy().astype(int), t.group_key.to_numpy(), t.fold.to_numpy(), t.row.to_numpy()
+
+    def tuned(X, y_, g):
+        return fit_logistic(X, y_, g, grid)
+
+    # Primary cell: nested C tuning in every outer fold and for the final whole-pool probe.
+    X = _load_layer(run, primary_pos, primary, rows)
+    score, models = oof_scores(tuned, X, y, groups, folds)
+    for k, model in zip(np.unique(folds), models):
+        joblib.dump(model, run.file(f"probes/fold_{k}_{_cell(primary_pos, primary)}.joblib"))
+    final = tuned(X, y, groups)
+    joblib.dump(final, run.file(f"probes/final_{_cell(primary_pos, primary)}.joblib"))
+    fold_C = [fitted_C(m) for m in models]
+    median_C = float(np.median(fold_C))
+    scores = {(primary_pos, primary): score}
+
+    # Secondary cells: in outer fold k, the C the primary cell chose on fold k's training rows (no leakage).
+    def oof_primary_C(X_):
+        score_ = np.full(len(y), np.nan)
+        for k, C in zip(np.unique(folds), fold_C):
+            te = folds == k
+            score_[te] = _pipeline(C).fit(X_[~te], y[~te]).predict_proba(X_[te])[:, 1]
+        return score_
+
+    for pos in positions:
+        for layer in layers:
+            if (pos, layer) != (primary_pos, primary):
+                scores[(pos, layer)] = oof_primary_C(_load_layer(run, pos, layer, rows))
+
+    cells = []
+    for (pos, layer), s in sorted(scores.items()):
+        _write_oof(run, _cell(pos, layer), t, s)
+        is_primary = (pos, layer) == (primary_pos, primary)
+        cells.append({"position": pos, "layer": layer, "auroc": auroc(s, y), "pr_auc": pr_auc(s, y),
+                      "n_rows": int(len(y)), "n_positive": int(y.sum()),
+                      "C": None if is_primary else fold_C, "fixed_C": not is_primary,  # per outer fold
+                      "C_source": None if is_primary else "primary_fold",
+                      "post_final_norm": layer == n_layers - 1})
+
+    baselines = {}
+    for name, B in (("b1", b1_features(t.d)),
+                    ("b2", b2_features(t.d, t.label_mass, t.reasoning_tokens, t.hit_limit, t.n_prompt_tokens,
+                                       t.len_diff))):
+        s, _ = oof_scores(tuned, B, y, groups, folds)
+        _write_oof(run, name, t, s)
+        joblib.dump(tuned(B, y, groups), run.file(f"probes/final_{name}.joblib"))
+        baselines[name] = {"auroc": auroc(s, y), "pr_auc": pr_auc(s, y)}
+
+    sweep = {"primary": {"position": primary_pos, "layer": primary}, "primary_fold_C": fold_C,
+             "median_C": median_C, "final_C": fitted_C(final), "positive_rate": float(y.mean()),
+             "n_layers": n_layers, "cells": cells, **baselines}
+    run.file("probes/sweep.json").write_text(json.dumps(_json_safe(sweep), indent=2))
     run_gate_and_generalization(cfg, run)
+    from .diagnostics import run_diagnostics  # imported here: diagnostics builds on this module
+    run_diagnostics(cfg, run)
     run.mark_done("train")
+
+
+# ---------------------------------------------------------------- gate and generalization
+
+class GateResult(NamedTuple):
+    passed: bool
+    vs_b1: BootResult
+    vs_b2: BootResult
+
+
+def gate(score_probe, score_b1, score_b2, y, groups, n_boot: int, gen) -> GateResult:
+    """Probe AUROC minus each baseline's, group bootstrap; passes iff both lower bounds are above 0."""
+    vs_b1 = group_bootstrap_diff(auroc, score_probe, score_b1, y, groups, n_boot, gen)
+    vs_b2 = group_bootstrap_diff(auroc, score_probe, score_b2, y, groups, n_boot, gen)
+    return GateResult(bool(vs_b1.lo > 0 and vs_b2.lo > 0), vs_b1, vs_b2)
+
+
+def _metrics(score, y) -> dict:
+    return {"auroc": auroc(score, y), "pr_auc": pr_auc(score, y)}
+
+
+def _boot_dict(b: BootResult) -> dict:
+    return b._asdict()
+
+
+def leave_one_source_out(dataset, y, groups, feats: dict, C_grid) -> dict:
+    """Per held-out `dataset`: train each feature set on the rest (nested fit_logistic), score the held-out rows.
+
+    Training rows whose group_key also appears in the held-out source are excluded (counted in
+    `n_group_overlap_excluded`). Metrics are NaN when the held-out source has no positives or the
+    remaining training rows have one class.
+    """
+    dataset, y, groups = np.asarray(dataset), np.asarray(y).astype(int), np.asarray(groups)
+    out = {}
+    for ds in sorted(set(dataset)):
+        te = dataset == ds
+        tr = ~te & ~np.isin(groups, groups[te])  # a question seen in the held-out source never trains
+        res = {"n_rows": int(te.sum()), "n_positive": int(y[te].sum()),
+               "n_group_overlap_excluded": int((~te).sum() - tr.sum())}
+        for name, X in feats.items():
+            if len(np.unique(y[tr])) < 2:
+                res[name] = {"auroc": float("nan"), "pr_auc": float("nan")}
+                continue
+            model = fit_logistic(X[tr], y[tr], groups[tr], C_grid)
+            res[name] = _metrics(model.predict_proba(X[te])[:, 1], y[te])
+        out[ds] = res
+    return out
+
+
+def _baseline_features(t: pd.DataFrame) -> dict:
+    return {"b1": b1_features(t.d),
+            "b2": b2_features(t.d, t.label_mass, t.reasoning_tokens, t.hit_limit, t.n_prompt_tokens, t.len_diff)}
+
+
+def run_gate_and_generalization(cfg: Config, run: RunDir) -> None:
+    """Write probes/gate.json (JudgeBench, final probes) and probes/generalization.json (leave-one-source-out)."""
+    primary_pos, primary = cfg.probe.primary_position, primary_layer(cfg, run)
+    cell = _cell(primary_pos, primary)
+    jb = test_table(run)
+    if jb.y.isna().any():
+        raise ValueError("the gate can't run on a yield run: test labels are masked")
+    jb_y = jb.y.to_numpy().astype(int)
+    jb_groups = jb.group_key.to_numpy()
+    items = pd.read_parquet(run.file("items.parquet"))[["item_id", "meta_split"]]
+    jb_split = jb.item_id.map(items.set_index("item_id").meta_split).to_numpy()
+
+    X = _load_layer(run, primary_pos, primary, jb.row.to_numpy())
+    feats = {"probe": X, **_baseline_features(jb)}
+    final = {"probe": joblib.load(run.file(f"probes/final_{cell}.joblib")),
+             "b1": joblib.load(run.file("probes/final_b1.joblib")),
+             "b2": joblib.load(run.file("probes/final_b2.joblib"))}
+    sc = {k: final[k].predict_proba(feats[k])[:, 1] for k in final}
+    res = gate(sc["probe"], sc["b1"], sc["b2"], jb_y, jb_groups, cfg.probe.n_boot, rng(cfg, BOOTSTRAP))
+
+    per_split = {}
+    for sp in sorted(set(jb_split)):
+        m = jb_split == sp
+        per_split[sp] = {"n_rows": int(m.sum()), "n_positive": int(jb_y[m].sum()),
+                         **{k: _metrics(sc[k][m], jb_y[m]) for k in sc}}
+
+    pool = pd.read_parquet(run.file("probes/pool_table.parquet"))
+    pool_y, pool_groups = pool.y.to_numpy().astype(int), pool.group_key.to_numpy()
+    oof = {k: pd.read_parquet(run.file(f"probes/oof_{n}.parquet")).score.to_numpy()
+           for k, n in (("probe", cell), ("b1", "b1"), ("b2", "b2"))}
+    pres = gate(oof["probe"], oof["b1"], oof["b2"], pool_y, pool_groups, cfg.probe.n_boot, rng(cfg, BOOTSTRAP))
+
+    gate_json = {"passed": res.passed, "vs_b1": _boot_dict(res.vs_b1), "vs_b2": _boot_dict(res.vs_b2),
+                 "n_rows": int(len(jb)), "n_positive": int(jb_y.sum()), "positive_rate": float(jb_y.mean()),
+                 "judgebench": {k: _metrics(sc[k], jb_y) for k in sc}, "per_meta_split": per_split,
+                 "pool_oof": {"report_only": True, "passed": pres.passed, "vs_b1": _boot_dict(pres.vs_b1),
+                              "vs_b2": _boot_dict(pres.vs_b2),
+                              **{k: _metrics(oof[k], pool_y) for k in oof}}}
+    run.file("probes/gate.json").write_text(json.dumps(_json_safe(gate_json), indent=2))
+
+    pool_X = _load_layer(run, primary_pos, primary, pool.row.to_numpy())
+    gen = leave_one_source_out(pool.dataset.to_numpy(), pool_y, pool_groups,
+                               {"probe": pool_X, **_baseline_features(pool)}, cfg.probe.C_grid)
+    run.file("probes/generalization.json").write_text(json.dumps(_json_safe(gen), indent=2))
